@@ -13,6 +13,7 @@
   --accent-strong: #00b88a;
   --accent-soft: rgba(0, 217, 163, 0.1);
   --label: #374151;
+  --topbar: rgba(248, 249, 250, 0.95);
   --font-heading: var(--font-lexend), 'Lexend', Arial, sans-serif;
 }
 
@@ -27,6 +28,7 @@
     --surface: rgba(255, 255, 255, 0.07);
     --soft-strong: #222222;
     --label: #d1d5db;
+    --topbar: rgba(17, 17, 17, 0.95);
   }
 }
 
@@ -1196,7 +1198,7 @@ button {
 .auth-field label {
   display: block;
   font-size: 13px;
-  color: #374151;
+  color: var(--label);
   margin-bottom: 7px;
 }
 

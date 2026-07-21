@@ -16,6 +16,13 @@ import {
   createSupabaseCookieAuthClient,
 } from "@/lib/supabase/server";
 import { extractErrorMessage } from "@/lib/errors";
+import {
+  extractSpotifyTrackId,
+  fetchSpotifyTrackInfo,
+  followArtist,
+  isSpotifyTrackUrl,
+  refreshSpotifyAccessToken,
+} from "@/lib/spotify";
 
 const DEMO_BRAND_EMAIL = "brand@voicerank.local";
 
@@ -330,9 +337,12 @@ export async function createMission(formData: FormData) {
   const brief = asString(formData, "brief");
   const requiredHashtag = asString(formData, "requiredHashtag");
   const requiredSound = asString(formData, "requiredSound");
+  const spotifyTrackUrl = asString(formData, "spotifyTrackUrl");
   const rewardPoolCents = parseCents(asString(formData, "rewardPool"));
   const minFollowerCountRaw = asString(formData, "minFollowerCount");
   const minFollowerCount = minFollowerCountRaw ? parseNumber(minFollowerCountRaw) : 0;
+  const minVideoSecondsRaw = asString(formData, "minVideoSeconds");
+  const minVideoSeconds = minVideoSecondsRaw ? parseNumber(minVideoSecondsRaw) : 0;
 
   // Parse up to 5 payout tiers — rows where either field is blank are skipped.
   const rawTiers = [0, 1, 2, 3, 4].flatMap((i) => {
@@ -362,11 +372,17 @@ export async function createMission(formData: FormData) {
   if (requiredSound && !isTikTokSoundUrl(requiredSound)) {
     redirect("/brand/missions/new?error=invalid_sound_url");
   }
+  if (spotifyTrackUrl && !isSpotifyTrackUrl(spotifyTrackUrl)) {
+    redirect("/brand/missions/new?error=invalid_spotify_url");
+  }
   if (rewardPoolCents === null || rewardPoolCents <= 0) {
     redirect("/brand/missions/new?error=invalid_reward_pool");
   }
   if (minFollowerCount === null || minFollowerCount < 0) {
     redirect("/brand/missions/new?error=invalid_min_follower_count");
+  }
+  if (minVideoSeconds === null || minVideoSeconds < 0) {
+    redirect("/brand/missions/new?error=invalid_min_video_seconds");
   }
   if (rawTiers.length === 0) {
     redirect("/brand/missions/new?error=no_payout_tiers");
@@ -405,6 +421,33 @@ export async function createMission(formData: FormData) {
     redirect("/brand/missions/new?error=insufficient_wallet_balance");
   }
 
+  // Resolve the optional Spotify track to its name + primary artist so creators
+  // see what they're following, and the follow action knows which artist id to
+  // target. Lookup failure is surfaced rather than silently dropping the track.
+  let spotifyFields: {
+    spotify_track_url: string;
+    spotify_track_id: string;
+    spotify_track_name: string;
+    spotify_artist_id: string;
+    spotify_artist_name: string;
+  } | null = null;
+  if (spotifyTrackUrl) {
+    const trackId = extractSpotifyTrackId(spotifyTrackUrl);
+    try {
+      const info = await fetchSpotifyTrackInfo(trackId!);
+      spotifyFields = {
+        spotify_track_url: spotifyTrackUrl,
+        spotify_track_id: info.trackId,
+        spotify_track_name: info.trackName,
+        spotify_artist_id: info.artistId,
+        spotify_artist_name: info.artistName,
+      };
+    } catch (error) {
+      console.error("Spotify track lookup failed:", error);
+      redirect("/brand/missions/new?error=spotify_lookup_failed");
+    }
+  }
+
   try {
     const supabase = createServerSupabaseClient();
     const deadline =
@@ -430,8 +473,10 @@ export async function createMission(formData: FormData) {
       required_hashtag: requiredHashtag,
       required_sound: requiredSound || null,
       minimum_follower_count: minFollowerCount || null,
+      minimum_video_seconds: minVideoSeconds || 0,
       disclosure_required: true,
       rules,
+      ...(spotifyFields ?? {}),
     });
 
     if (error) throw error;
@@ -817,11 +862,12 @@ export async function submitTikTokVideo(formData: FormData) {
     const supabaseMission = createServerSupabaseClient();
     const { data: missionRow } = await supabaseMission
       .from("missions")
-      .select("minimum_views, required_sound")
+      .select("minimum_views, required_sound, minimum_video_seconds")
       .eq("id", missionId)
       .maybeSingle();
 
     const minimumViews = missionRow?.minimum_views ?? 0;
+    const minimumVideoSeconds = missionRow?.minimum_video_seconds ?? 0;
     const requiredSoundKeyword = missionRow?.required_sound
       ? extractSoundKeyword(missionRow.required_sound)
       : null;
@@ -839,6 +885,12 @@ export async function submitTikTokVideo(formData: FormData) {
       videoStats.some((stats) => (stats?.viewCount ?? 0) < minimumViews)
     ) {
       validationError = "insufficient_views";
+    } else if (
+      minimumVideoSeconds > 0 &&
+      // duration is official API data, so this is a reliable hard gate.
+      videoStats.some((stats) => (stats?.durationSeconds ?? 0) < minimumVideoSeconds)
+    ) {
+      validationError = "video_too_short";
     } else if (requiredSoundKeyword) {
       // Caption keyword matching is a heuristic, not real sound-usage data (TikTok's
       // public API doesn't expose it) — flag mismatches for admin review instead of
@@ -921,6 +973,127 @@ export async function unlinkTikTok() {
         tiktok_access_token: null,
         tiktok_refresh_token: null,
         tiktok_token_expires_at: null,
+      })
+      .eq("id", creator.id);
+
+    if (error) throw error;
+    revalidatePath("/creator/profile");
+  } catch (error) {
+    writeErrorRedirect("/creator/profile", error);
+  }
+
+  redirect("/creator/profile");
+}
+
+// The Spotify campaign action: follow the mission's artist on the creator's
+// connected Spotify account, then record it so the campaign unlocks. Following
+// is a genuine fan action (API-supported, free-tier friendly) — this never
+// counts a stream, which Spotify prohibits as artificial/incentivized.
+export async function followSpotifyArtistForMission(formData: FormData) {
+  const session = await requireRole("creator");
+  const missionId = asString(formData, "missionId");
+  const backTo = `/campaigns/${missionId}`;
+
+  if (!uuidPattern.test(missionId)) {
+    redirect("/campaigns");
+  }
+
+  const supabase = createServerSupabaseClient();
+
+  const [{ data: creator, error: creatorError }, { data: mission, error: missionError }] =
+    await Promise.all([
+      supabase
+        .from("creators")
+        .select(
+          "id, spotify_access_token, spotify_refresh_token, spotify_token_expires_at",
+        )
+        .eq("user_id", session.id)
+        .maybeSingle(),
+      supabase
+        .from("missions")
+        .select("id, spotify_artist_id")
+        .eq("id", missionId)
+        .maybeSingle(),
+    ]);
+
+  if (creatorError || missionError) {
+    writeErrorRedirect(backTo, creatorError ?? missionError);
+  }
+  if (!mission?.spotify_artist_id) {
+    redirect(`${backTo}?error=spotify_no_action`);
+  }
+  if (!creator?.spotify_access_token || !creator.spotify_refresh_token) {
+    redirect(`${backTo}?error=spotify_required`);
+  }
+
+  try {
+    let accessToken = creator.spotify_access_token;
+    const expiresAt = creator.spotify_token_expires_at
+      ? new Date(creator.spotify_token_expires_at).getTime()
+      : 0;
+
+    if (expiresAt < Date.now() + 60_000) {
+      const refreshed = await refreshSpotifyAccessToken(creator.spotify_refresh_token);
+      accessToken = refreshed.accessToken;
+      await supabase
+        .from("creators")
+        .update({
+          spotify_access_token: refreshed.accessToken,
+          spotify_refresh_token: refreshed.refreshToken,
+          spotify_token_expires_at: new Date(
+            Date.now() + refreshed.expiresInSeconds * 1000,
+          ).toISOString(),
+        })
+        .eq("id", creator.id);
+    }
+
+    await followArtist(accessToken, mission.spotify_artist_id);
+
+    // Idempotent: unique (mission_id, creator_id) means re-following is a no-op.
+    const { error: actionError } = await supabase.from("spotify_campaign_actions").upsert(
+      {
+        mission_id: missionId,
+        creator_id: creator.id,
+        action_type: "follow_artist",
+        spotify_artist_id: mission.spotify_artist_id,
+        completed_at: new Date().toISOString(),
+      },
+      { onConflict: "mission_id,creator_id" },
+    );
+    if (actionError) throw actionError;
+
+    revalidatePath(backTo);
+  } catch (error) {
+    console.error("Spotify follow action failed:", error);
+    redirect(`${backTo}?error=spotify_follow_failed`);
+  }
+
+  redirect(`${backTo}?success=spotify_followed`);
+}
+
+export async function unlinkSpotify() {
+  const session = await requireRole("creator");
+
+  try {
+    const supabase = createServerSupabaseClient();
+    const { data: creator, error: findError } = await supabase
+      .from("creators")
+      .select("id")
+      .eq("user_id", session.id)
+      .maybeSingle();
+
+    if (findError) throw findError;
+    if (!creator) redirect("/creator/profile?error=write_failed");
+
+    const { error } = await supabase
+      .from("creators")
+      .update({
+        spotify_user_id: null,
+        spotify_display_name: null,
+        spotify_access_token: null,
+        spotify_refresh_token: null,
+        spotify_token_expires_at: null,
+        spotify_connected_at: null,
       })
       .eq("id", creator.id);
 

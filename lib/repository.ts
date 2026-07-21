@@ -19,7 +19,7 @@ const getCreatorRecord = cache(async (userId: string) => {
   const supabase = createServerSupabaseClient();
   const { data, error } = await supabase
     .from("creators")
-    .select("id, display_name, tiktok_handle, tiktok_username, tiktok_avatar_url, tiktok_verified_at")
+    .select("id, display_name, tiktok_handle, tiktok_username, tiktok_avatar_url, tiktok_verified_at, spotify_display_name, spotify_connected_at")
     .eq("user_id", userId)
     .order("created_at", { ascending: true })
     .limit(1)
@@ -32,6 +32,8 @@ const getCreatorRecord = cache(async (userId: string) => {
     tiktok_username: string | null;
     tiktok_avatar_url: string | null;
     tiktok_verified_at: string | null;
+    spotify_display_name: string | null;
+    spotify_connected_at: string | null;
   } | null;
 });
 
@@ -59,7 +61,13 @@ type MissionRow = {
   rejected_at?: string | null;
   rules: string[] | null;
   minimum_follower_count?: number | null;
+  minimum_video_seconds?: number | null;
   payout_tiers?: { min_views: number; payout_per_3_cents: number }[] | null;
+  spotify_track_url?: string | null;
+  spotify_track_id?: string | null;
+  spotify_track_name?: string | null;
+  spotify_artist_id?: string | null;
+  spotify_artist_name?: string | null;
   brands: BrandRow | BrandRow[] | null;
 };
 
@@ -181,6 +189,12 @@ function mapMission(row: MissionRow) {
     requiredHashtag: row.required_hashtag,
     requiredSound: row.required_sound ?? "Creator choice",
     minFollowerCount: row.minimum_follower_count ?? null,
+    minVideoSeconds: row.minimum_video_seconds ?? 0,
+    spotifyTrackUrl: row.spotify_track_url ?? null,
+    spotifyTrackId: row.spotify_track_id ?? null,
+    spotifyTrackName: row.spotify_track_name ?? null,
+    spotifyArtistId: row.spotify_artist_id ?? null,
+    spotifyArtistName: row.spotify_artist_name ?? null,
     fundingStatus: row.funded_at ? ("Funded" as const) : ("Pending deposit" as const),
     depositReference: row.deposit_reference,
     approvedAt: row.approved_at,
@@ -191,6 +205,9 @@ function mapMission(row: MissionRow) {
           `Use ${row.required_hashtag}`,
           row.required_sound ? `Use ${row.required_sound}` : "Creator choice sound",
           `${firstTier.minViews.toLocaleString()} views required for each submission`,
+          ...(row.minimum_video_seconds && row.minimum_video_seconds > 0
+            ? [`Video at least ${row.minimum_video_seconds}s long`]
+            : []),
           `${formatMoney(row.payout_per_3_submissions_cents ?? 0)} paid per 3 approved submissions`,
           row.disclosure_required ? "Add paid partnership disclosure" : "Disclosure optional",
         ],
@@ -564,8 +581,39 @@ export async function getCreatorProfile(userId: string) {
         tiktokUsername: row.tiktok_username,
         tiktokAvatarUrl: row.tiktok_avatar_url,
         verifiedAt: row.tiktok_verified_at,
+        spotifyConnected: Boolean(row.spotify_connected_at),
+        spotifyDisplayName: row.spotify_display_name,
       }
     : null;
+}
+
+// Spotify state the campaign page needs for the logged-in creator: whether they
+// have connected Spotify at all, and whether they've already done this mission's
+// follow action. Returns nulls for non-creators / not-logged-in.
+export async function getCreatorSpotifyMissionState(userId: string, missionId: string) {
+  return trySupabase(async () => {
+    const supabase = createServerSupabaseClient();
+    const { data: creator, error } = await supabase
+      .from("creators")
+      .select("id, spotify_connected_at")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error) throw error;
+    if (!creator) return { connected: false, followed: false };
+
+    const connected = Boolean(creator.spotify_connected_at);
+    if (!connected) return { connected: false, followed: false };
+
+    const { data: action, error: actionError } = await supabase
+      .from("spotify_campaign_actions")
+      .select("id")
+      .eq("mission_id", missionId)
+      .eq("creator_id", creator.id)
+      .maybeSingle();
+    if (actionError) throw actionError;
+
+    return { connected: true, followed: Boolean(action) };
+  }) ?? { connected: false, followed: false };
 }
 
 function startOfCurrentMonth() {

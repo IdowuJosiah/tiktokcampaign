@@ -28,6 +28,14 @@ const errors: Record<string, string> = {
   tiktok_profile_required: "Link TikTok before adding payout details.",
   tiktok_not_configured: "TikTok login not configured. Add TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET.",
   tiktok_oauth_failed: "TikTok verification failed or was cancelled.",
+  spotify_not_configured: "Spotify login not configured. Add SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.",
+  spotify_oauth_failed: "Spotify connection failed or was cancelled.",
+  spotify_needs_tiktok_first: "Link your TikTok account before connecting Spotify.",
+  spotify_required: "Connect your Spotify account first, then follow the artist.",
+  spotify_no_action: "This campaign has no Spotify action.",
+  spotify_follow_failed: "Couldn't follow the artist on Spotify. Try reconnecting your account.",
+  invalid_spotify_url: "Enter a valid Spotify track link (open.spotify.com/track/...).",
+  spotify_lookup_failed: "Couldn't read that Spotify track. Check the link and that Spotify keys are set.",
   tiktok_username_unavailable: "TikTok returned no username. Ensure user.info.profile scope is approved in the developer portal.",
   account_unresolved: "Resolve the account name before saving.",
   invalid_tiktok_links: "Each entry must be a unique TikTok video link.",
@@ -41,6 +49,8 @@ const errors: Record<string, string> = {
   invalid_payout_amount: "Enter a payout amount greater than ₦0.",
   invalid_views_per_submission: "Enter a valid views-per-submission number.",
   invalid_min_follower_count: "Minimum follower count must be a positive number.",
+  invalid_min_video_seconds: "Minimum video length must be a positive number of seconds.",
+  video_too_short: "One or more videos are shorter than this campaign's minimum length.",
   no_payout_tiers: "Add at least one payout tier.",
   invalid_tier_views: "Each tier needs a valid minimum view count.",
   invalid_tier_payout: "Each tier needs a payout amount greater than ₦0.",
@@ -76,6 +86,8 @@ const successes: Record<string, string> = {
   submitted_for_sound_review: "Submitted! Sound check flagged for manual review on one or more videos.",
   withdrawal_requested: "Withdrawal requested. Payout coming to your bank shortly.",
   withdrawal_sent: "Transfer initiated to your bank account.",
+  spotify_connected: "Spotify account connected.",
+  spotify_followed: "You're now following the artist on Spotify. Campaign unlocked!",
 };
 
 export function FormStatus({ error, success }: { error?: string; success?: string }) {

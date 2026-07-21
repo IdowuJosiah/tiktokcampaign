@@ -49,6 +49,11 @@ export default async function NewMissionPage({
                   <input name="requiredSound" type="url" placeholder="https://www.tiktok.com/music/your-sound-12345" style={{ width: "100%", height: 46, padding: "0 14px", fontSize: 14, color: "var(--foreground)", background: "var(--panel)", border: "1px solid var(--line)", borderRadius: 8, outline: "none", fontFamily: "inherit", boxSizing: "border-box" }} />
                 </div>
               </div>
+              <div>
+                <label style={{ display: "block", fontSize: 13, color: "var(--label)", marginBottom: 7 }}>Spotify track <span style={{ color: "var(--muted)", fontWeight: 400 }}>(optional — creators follow your artist to unlock)</span></label>
+                <input name="spotifyTrackUrl" type="url" placeholder="https://open.spotify.com/track/..." style={{ width: "100%", height: 46, padding: "0 14px", fontSize: 14, color: "var(--foreground)", background: "var(--panel)", border: "1px solid var(--line)", borderRadius: 8, outline: "none", fontFamily: "inherit", boxSizing: "border-box" }} />
+                <p style={{ fontSize: 12, color: "var(--muted)", margin: "7px 0 0", lineHeight: 1.5 }}>Creators connect Spotify and follow this track&apos;s artist as a campaign action. It grows your real fanbase — it is not a stream count.</p>
+              </div>
             </div>
           </div>
 
@@ -63,6 +68,11 @@ export default async function NewMissionPage({
               <div>
                 <label style={{ display: "block", fontSize: 13, color: "var(--label)", marginBottom: 7 }}>Minimum followers <span style={{ color: "var(--muted)", fontWeight: 400 }}>(optional)</span></label>
                 <input min="0" name="minFollowerCount" type="number" placeholder="e.g. 1000" style={{ width: "100%", height: 46, padding: "0 14px", fontSize: 14, color: "var(--foreground)", background: "var(--panel)", border: "1px solid var(--line)", borderRadius: 8, outline: "none", fontFamily: "inherit", boxSizing: "border-box" }} />
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 13, color: "var(--label)", marginBottom: 7 }}>Minimum video length <span style={{ color: "var(--muted)", fontWeight: 400 }}>(optional — seconds)</span></label>
+                <input min="0" name="minVideoSeconds" type="number" placeholder="e.g. 15" style={{ width: "100%", height: 46, padding: "0 14px", fontSize: 14, color: "var(--foreground)", background: "var(--panel)", border: "1px solid var(--line)", borderRadius: 8, outline: "none", fontFamily: "inherit", boxSizing: "border-box" }} />
+                <p style={{ fontSize: 12, color: "var(--muted)", margin: "7px 0 0", lineHeight: 1.5 }}>Verified against TikTok&apos;s video data on submit. Videos shorter than this are rejected.</p>
               </div>
             </div>
           </div>
