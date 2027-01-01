@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { getAppOrigin } from "@/lib/origin";
 import { exchangeCodeForAccessToken, fetchTikTokUserInfo } from "@/lib/tiktok";
 
 export async function GET(request: NextRequest) {
@@ -32,7 +33,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL("/login?error=creator_required", request.url));
   }
 
-  const origin = process.env.NEXT_PUBLIC_SITE_URL ?? url.origin;
+  const origin = getAppOrigin(url.origin);
   const redirectUri = `${origin}/api/tiktok/callback`;
 
   try {

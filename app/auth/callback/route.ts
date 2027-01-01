@@ -5,6 +5,7 @@ import type { UserRole } from "@/lib/domain";
 import { setAppSession } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { exchangeGoogleCodeForTokens, fetchGoogleUserInfo } from "@/lib/google";
+import { getAppOrigin } from "@/lib/origin";
 
 function normalizeRole(role: unknown): UserRole {
   if (role === "admin") return "admin";
@@ -90,7 +91,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL("/login?error=oauth_exchange_failed", request.url));
   }
 
-  const origin = process.env.NEXT_PUBLIC_SITE_URL ?? url.origin;
+  const origin = getAppOrigin(url.origin);
   const redirectUri = `${origin}/auth/callback`;
 
   try {

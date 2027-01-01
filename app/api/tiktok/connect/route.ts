@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
+import { getAppOrigin } from "@/lib/origin";
 import { buildAuthorizeUrl, createPkcePair, createState } from "@/lib/tiktok";
 
 export async function GET(request: NextRequest) {
@@ -10,7 +11,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL("/login?error=creator_required", request.url));
   }
 
-  const origin = process.env.NEXT_PUBLIC_SITE_URL ?? new URL(request.url).origin;
+  const origin = getAppOrigin(new URL(request.url).origin);
   const redirectUri = `${origin}/api/tiktok/callback`;
   const { codeVerifier, codeChallenge } = createPkcePair();
   const state = createState();

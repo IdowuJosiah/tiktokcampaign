@@ -18,6 +18,7 @@ import {
   createPkcePair as createGooglePkcePair,
   createState as createGoogleState,
 } from "@/lib/google";
+import { getAppOrigin } from "@/lib/origin";
 import { extractErrorMessage } from "@/lib/errors";
 import {
   extractSpotifyTrackId,
@@ -541,10 +542,7 @@ export async function initiateBrandDeposit(formData: FormData) {
   }
 
   const headerStore = await headers();
-  const origin =
-    headerStore.get("origin") ??
-    process.env.NEXT_PUBLIC_SITE_URL ??
-    "http://localhost:3000";
+  const origin = getAppOrigin(headerStore.get("origin"));
   const reference = `brand_${brandId.slice(0, 8)}_${Date.now()}`;
 
   let authorizationUrl: string;
@@ -623,10 +621,7 @@ export async function signUp(formData: FormData) {
 
 export async function continueWithGoogle(formData: FormData) {
   const headerStore = await headers();
-  const origin =
-    headerStore.get("origin") ??
-    process.env.NEXT_PUBLIC_SITE_URL ??
-    "http://localhost:3000";
+  const origin = getAppOrigin(headerStore.get("origin"));
   const role = formData.get("role") === "brand" ? "brand" : "creator";
 
   const { codeVerifier, codeChallenge } = createGooglePkcePair();
