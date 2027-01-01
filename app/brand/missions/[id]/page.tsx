@@ -3,18 +3,20 @@ import { notFound } from "next/navigation";
 import { AppShell } from "@/app/components/AppShell";
 import { SubmissionRow } from "@/app/components/SubmissionRow";
 import { requireRole } from "@/lib/auth";
-import { findMissionForOps, listMissionSubmissions } from "@/lib/repository";
+import { findMissionForBrand, listMissionSubmissions } from "@/lib/repository";
 
 export default async function BrandMissionDetailPage({
   params,
 }: {
   params: Promise<{ id: string }>;
 }) {
-  await requireRole("brand");
+  const session = await requireRole("brand");
   const { id } = await params;
-  const [mission, submissions] = await Promise.all([findMissionForOps(id), listMissionSubmissions(id)]);
+  const mission = await findMissionForBrand(id, session.id);
 
   if (!mission) notFound();
+
+  const submissions = await listMissionSubmissions(id);
 
   const approved = submissions.filter((s) => s.status === "Approved").length;
   const pending = submissions.filter((s) => s.status === "Pending").length;

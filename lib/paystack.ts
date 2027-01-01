@@ -1,4 +1,5 @@
 import "server-only";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 const INITIALIZE_URL = "https://api.paystack.co/transaction/initialize";
 const VERIFY_URL = "https://api.paystack.co/transaction/verify";
@@ -10,6 +11,7 @@ export async function initializePaystackTransaction(params: {
   amountCents: number;
   reference: string;
   callbackUrl: string;
+  metadata?: Record<string, unknown>;
 }) {
   const secretKey = process.env.PAYSTACK_SECRET_KEY;
   if (!secretKey) throw new Error("PAYSTACK_SECRET_KEY is not configured.");
@@ -25,6 +27,7 @@ export async function initializePaystackTransaction(params: {
       amount: params.amountCents,
       reference: params.reference,
       callback_url: params.callbackUrl,
+      ...(params.metadata ? { metadata: params.metadata } : {}),
     }),
   });
 
@@ -54,6 +57,7 @@ export async function verifyPaystackTransaction(reference: string) {
     success: payload.data.status === "success",
     amountCents: payload.data.amount as number,
     currency: payload.data.currency as string,
+    metadata: (payload.data.metadata ?? null) as Record<string, unknown> | null,
   };
 }
 
@@ -92,6 +96,7 @@ export async function initiatePaystackTransfer(params: {
   amountCents: number;
   recipientCode: string;
   reason: string;
+  reference?: string;
 }) {
   const secretKey = process.env.PAYSTACK_SECRET_KEY;
   if (!secretKey) throw new Error("PAYSTACK_SECRET_KEY is not configured.");
@@ -107,6 +112,7 @@ export async function initiatePaystackTransfer(params: {
       amount: params.amountCents,
       recipient: params.recipientCode,
       reason: params.reason,
+      ...(params.reference ? { reference: params.reference } : {}),
     }),
   });
 
@@ -116,4 +122,14 @@ export async function initiatePaystackTransfer(params: {
   }
 
   return payload.data.transfer_code as string;
+}
+
+export function verifyPaystackWebhookSignature(rawBody: string, signature: string): boolean {
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  if (!secretKey || !signature) return false;
+  const expected = createHmac("sha512", secretKey).update(rawBody).digest("hex");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const actualBuf = Buffer.from(signature, "utf8");
+  if (expectedBuf.length !== actualBuf.length) return false;
+  return timingSafeEqual(expectedBuf, actualBuf);
 }

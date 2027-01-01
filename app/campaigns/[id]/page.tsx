@@ -1,20 +1,30 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AppShell } from "@/app/components/AppShell";
+import { FormStatus } from "@/app/components/FormStatus";
+import { followSpotifyArtistForMission } from "@/app/actions";
 import { getAppSession } from "@/lib/auth";
-import { findMission } from "@/lib/repository";
+import { findMission, getCreatorSpotifyMissionState } from "@/lib/repository";
 
 export default async function CampaignBriefPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ error?: string; success?: string }>;
 }) {
   const { id } = await params;
+  const { error, success } = await searchParams;
   const [session, campaign] = await Promise.all([getAppSession(), findMission(id)]);
 
   if (!campaign || campaign.status !== "Live") {
     notFound();
   }
+
+  const spotifyState =
+    session?.role === "creator" && campaign.spotifyArtistId
+      ? await getCreatorSpotifyMissionState(session.id, id)
+      : null;
 
   return (
     <AppShell>
@@ -157,6 +167,60 @@ export default async function CampaignBriefPage({
             <span style={{ fontSize: 14, color: "var(--foreground)" }}>{campaign.payoutTiers && campaign.payoutTiers.length > 1 ? " per 3 approved submissions, depending on your view count." : " per 3 approved submissions in this campaign."}</span>
           </div>
         </div>
+
+        {/* Spotify follow-the-artist action */}
+        {campaign.spotifyArtistId && (
+          <div style={{ background: "var(--panel)", border: "1px solid rgba(29,185,84,0.35)", borderRadius: 14, padding: 20, marginTop: 18 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="#1db954" aria-hidden><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.586 14.424a.623.623 0 0 1-.857.207c-2.348-1.435-5.304-1.76-8.785-.964a.623.623 0 0 1-.277-1.215c3.809-.87 7.077-.496 9.712 1.115a.623.623 0 0 1 .207.857zm1.223-2.722a.78.78 0 0 1-1.072.257c-2.687-1.652-6.785-2.131-9.965-1.166a.78.78 0 1 1-.452-1.492c3.632-1.102 8.147-.568 11.232 1.328a.78.78 0 0 1 .257 1.073zm.105-2.835c-3.223-1.914-8.54-2.09-11.618-1.156a.935.935 0 1 1-.542-1.79c3.532-1.072 9.404-.865 13.115 1.337a.936.936 0 0 1-.955 1.609z"/></svg>
+              <div style={{ fontSize: 14, fontWeight: 700 }}>Follow the artist on Spotify</div>
+            </div>
+            <p style={{ fontSize: 13, color: "var(--muted)", margin: "0 0 14px", lineHeight: 1.5 }}>
+              This campaign asks you to follow <strong style={{ color: "var(--foreground)" }}>{campaign.spotifyArtistName ?? "the artist"}</strong>
+              {campaign.spotifyTrackName ? <> — the artist behind <strong style={{ color: "var(--foreground)" }}>{campaign.spotifyTrackName}</strong></> : null}. Have a listen below, then follow to unlock the campaign.
+            </p>
+
+            {campaign.spotifyTrackId && (
+              <iframe
+                title="Spotify track preview"
+                src={`https://open.spotify.com/embed/track/${campaign.spotifyTrackId}`}
+                width="100%"
+                height="152"
+                frameBorder="0"
+                allow="encrypted-media"
+                loading="lazy"
+                style={{ borderRadius: 12, marginBottom: 14, border: "none", display: "block" }}
+              />
+            )}
+
+            {session?.role === "creator" ? (
+              spotifyState?.followed ? (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, height: 44, padding: "0 18px", fontSize: 14, fontWeight: 700, color: "#1db954", background: "rgba(29,185,84,0.1)", border: "1px solid rgba(29,185,84,0.3)", borderRadius: 10 }}>
+                  ✓ You&apos;re following {campaign.spotifyArtistName ?? "this artist"}
+                </div>
+              ) : spotifyState?.connected ? (
+                <form action={followSpotifyArtistForMission}>
+                  <input type="hidden" name="missionId" value={campaign.id} />
+                  <button type="submit" style={{ height: 44, padding: "0 22px", fontFamily: "inherit", fontSize: 14, fontWeight: 700, color: "#fff", background: "#1db954", border: "none", borderRadius: 10, cursor: "pointer" }}>
+                    Follow {campaign.spotifyArtistName ?? "artist"} on Spotify
+                  </button>
+                </form>
+              ) : (
+                <a href="/api/spotify/connect" style={{ display: "inline-flex", alignItems: "center", height: 44, padding: "0 22px", fontFamily: "inherit", fontSize: 14, fontWeight: 700, color: "#fff", background: "#1db954", border: "none", borderRadius: 10, textDecoration: "none" }}>
+                  Connect Spotify to follow
+                </a>
+              )
+            ) : (
+              <p style={{ fontSize: 13, color: "var(--muted)", margin: 0 }}>Sign in as a creator to complete this action.</p>
+            )}
+          </div>
+        )}
+
+        {(error || success) && (
+          <div style={{ marginTop: 18 }}>
+            <FormStatus error={error} success={success} />
+          </div>
+        )}
 
         {/* Actions */}
         <div style={{ display: "flex", gap: 14, marginTop: 26 }}>

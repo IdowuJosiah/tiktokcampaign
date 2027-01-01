@@ -16,5 +16,6 @@ alter table wallet_transactions enable row level security;
 alter table creator_payout_profiles enable row level security;
 alter table creator_identity_verifications enable row level security;
 alter table brand_wallet_transactions enable row level security;
+alter table if exists spotify_campaign_actions enable row level security;
 
 notify pgrst, 'reload schema';

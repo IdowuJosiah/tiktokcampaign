@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAppSession } from "@/lib/auth";
 
 export async function GET(request: NextRequest) {
+  const session = await getAppSession();
+  if (!session || session.role !== "creator") {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
   const nin = request.nextUrl.searchParams.get("nin");
 
   if (!nin || !/^\d{11}$/.test(nin)) {

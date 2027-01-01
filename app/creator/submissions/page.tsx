@@ -33,7 +33,7 @@ export default async function CreatorSubmissionsPage() {
       <div style={{ marginBottom: 28, display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
         <div>
           <h1 style={{ fontFamily: "var(--font-heading)", fontWeight: 600, fontSize: 26, margin: 0 }}>My Submissions</h1>
-          <p style={{ color: "var(--muted)", fontSize: 15, margin: "6px 0 0" }}>Track your videos across every campaign you've joined</p>
+          <p style={{ color: "var(--muted)", fontSize: 15, margin: "6px 0 0" }}>Track your videos across every campaign you&apos;ve joined</p>
         </div>
         <Link href="/creator/submit" style={{ height: 40, padding: "0 18px", fontFamily: "inherit", fontSize: 14, fontWeight: 700, color: "#000", background: "#00d9a3", border: "none", borderRadius: 8, display: "inline-flex", alignItems: "center", textDecoration: "none" }}>
           Submit a new link
@@ -48,7 +48,7 @@ export default async function CreatorSubmissionsPage() {
 
       {grouped.size === 0 ? (
         <div style={{ padding: 32, textAlign: "center", color: "var(--muted)", background: "var(--panel)", border: "1px solid var(--line)", borderRadius: 14 }}>
-          You haven't submitted any videos yet.{" "}
+          You haven&apos;t submitted any videos yet.{" "}
           <Link href="/creator/submit" style={{ color: "#00d9a3" }}>Submit your first link →</Link>
         </div>
       ) : (

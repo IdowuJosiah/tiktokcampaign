@@ -4,7 +4,7 @@ import { PayoutSetupForm } from "@/app/components/profile/PayoutSetupForm";
 import { requireRole } from "@/lib/auth";
 import { getCreatorPayoutReadiness, getCreatorProfile, listCreatorSubmissions } from "@/lib/repository";
 import { SubmissionRow } from "@/app/components/SubmissionRow";
-import { unlinkTikTok } from "@/app/actions";
+import { unlinkTikTok, unlinkSpotify } from "@/app/actions";
 
 export default async function CreatorProfilePage({
   searchParams,
@@ -47,7 +47,7 @@ export default async function CreatorProfilePage({
             ))}
           </div>
         </div>
-        <div style={{ height: 6, width: 160, background: "rgba(0,0,0,0.1)", borderRadius: 99, overflow: "hidden" }}>
+        <div style={{ height: 6, width: 160, background: "var(--surface)", borderRadius: 99, overflow: "hidden" }}>
           <div style={{ height: "100%", width: `${(completedSteps / steps.length) * 100}%`, background: "#00d9a3", borderRadius: 99 }} />
         </div>
       </div>
@@ -95,6 +95,33 @@ export default async function CreatorProfilePage({
             defaultAccountNumber={payout.accountNumber}
             defaultBankName={payout.bankName}
           />
+        </div>
+      </div>
+
+      {/* Spotify — optional, only needed for campaigns with a follow-the-artist action */}
+      <div style={{ background: "var(--panel)", border: "1px solid var(--line)", borderRadius: 14, padding: 24, marginBottom: 24 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+            <div style={{ width: 44, height: 44, flexShrink: 0, borderRadius: "50%", background: "rgba(29,185,84,0.12)", border: "1px solid rgba(29,185,84,0.35)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="#1db954" aria-hidden><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.586 14.424a.623.623 0 0 1-.857.207c-2.348-1.435-5.304-1.76-8.785-.964a.623.623 0 0 1-.277-1.215c3.809-.87 7.077-.496 9.712 1.115a.623.623 0 0 1 .207.857zm1.223-2.722a.78.78 0 0 1-1.072.257c-2.687-1.652-6.785-2.131-9.965-1.166a.78.78 0 1 1-.452-1.492c3.632-1.102 8.147-.568 11.232 1.328a.78.78 0 0 1 .257 1.073zm.105-2.835c-3.223-1.914-8.54-2.09-11.618-1.156a.935.935 0 1 1-.542-1.79c3.532-1.072 9.404-.865 13.115 1.337a.936.936 0 0 1-.955 1.609z"/></svg>
+            </div>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--muted)", letterSpacing: ".5px", textTransform: "uppercase" }}>Optional</div>
+              <h2 style={{ fontFamily: "var(--font-heading)", fontSize: 18, fontWeight: 600, margin: "2px 0 0" }}>Spotify Account</h2>
+              {creator?.spotifyConnected ? (
+                <div style={{ fontSize: 13, color: "#1db954", marginTop: 2 }}>✓ Connected{creator.spotifyDisplayName ? ` as ${creator.spotifyDisplayName}` : ""}</div>
+              ) : (
+                <p style={{ fontSize: 13, color: "var(--muted)", margin: "2px 0 0", maxWidth: 460, lineHeight: 1.5 }}>Connect Spotify to join campaigns that ask you to follow the artist. Free accounts work too.</p>
+              )}
+            </div>
+          </div>
+          {creator?.spotifyConnected ? (
+            <form action={unlinkSpotify}>
+              <button type="submit" style={{ display: "inline-flex", alignItems: "center", padding: "0 16px", height: 38, fontSize: 14, borderRadius: 8, background: "transparent", border: "1px solid rgba(255,80,80,0.4)", color: "#ff5050", cursor: "pointer", fontFamily: "inherit" }}>Disconnect</button>
+            </form>
+          ) : (
+            <a href="/api/spotify/connect" style={{ display: "inline-flex", alignItems: "center", height: 42, padding: "0 20px", fontFamily: "inherit", fontSize: 14, fontWeight: 700, color: "#fff", background: "#1db954", border: "none", borderRadius: 8, textDecoration: "none", whiteSpace: "nowrap" }}>Connect Spotify</a>
+          )}
         </div>
       </div>
 

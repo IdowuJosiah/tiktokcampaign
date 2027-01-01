@@ -174,6 +174,7 @@ function normalizeShareUrl(value: string) {
 export type TikTokVideoStats = {
   viewCount: number;
   description: string;
+  durationSeconds: number;
 };
 
 export async function findTikTokVideoByShareUrl(
@@ -184,7 +185,7 @@ export async function findTikTokVideoByShareUrl(
   let cursor: number | undefined;
 
   for (let page = 0; page < 5; page++) {
-    const response = await fetch(`${VIDEO_LIST_URL}?fields=id,share_url,view_count,video_description`, {
+    const response = await fetch(`${VIDEO_LIST_URL}?fields=id,share_url,view_count,video_description,duration`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -202,11 +203,16 @@ export async function findTikTokVideoByShareUrl(
       share_url: string;
       view_count: number;
       video_description: string;
+      duration: number;
     }>;
 
     const match = videos.find((video) => normalizeShareUrl(video.share_url) === target);
     if (match) {
-      return { viewCount: match.view_count, description: match.video_description ?? "" };
+      return {
+        viewCount: match.view_count,
+        description: match.video_description ?? "",
+        durationSeconds: match.duration ?? 0,
+      };
     }
 
     if (!data.data?.has_more) return null;

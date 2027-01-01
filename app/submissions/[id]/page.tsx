@@ -2,7 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AppShell } from "@/app/components/AppShell";
 import { requireRole } from "@/lib/auth";
-import { findSubmission, getCreatorPayoutReadiness, missionTitle } from "@/lib/repository";
+import { findSubmissionForCreator, getCreatorPayoutReadiness, missionTitle } from "@/lib/repository";
 
 export default async function SubmissionDetailPage({
   params,
@@ -12,7 +12,7 @@ export default async function SubmissionDetailPage({
   const session = await requireRole("creator");
   const { id } = await params;
   const [submission, payout] = await Promise.all([
-    findSubmission(id),
+    findSubmissionForCreator(id, session.id),
     getCreatorPayoutReadiness(session.id),
   ]);
 

@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAppSession } from "@/lib/auth";
 
 export async function GET(request: NextRequest) {
+  const session = await getAppSession();
+  if (!session || session.role !== "creator") {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
   const secretKey = process.env.PAYSTACK_SECRET_KEY;
   const url = new URL(request.url);
   const accountNumber = url.searchParams.get("account_number")?.trim() ?? "";

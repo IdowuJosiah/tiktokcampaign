@@ -18,6 +18,12 @@ export type Mission = {
   requirements: string[];
   payoutTiers?: PayoutTier[];
   minFollowerCount?: number | null;
+  minVideoSeconds?: number | null;
+  spotifyTrackUrl?: string | null;
+  spotifyTrackId?: string | null;
+  spotifyTrackName?: string | null;
+  spotifyArtistId?: string | null;
+  spotifyArtistName?: string | null;
   fundingStatus?: "Funded" | "Pending deposit";
   depositReference?: string | null;
   approvedAt?: string | null;
