@@ -1,4 +1,5 @@
 import { cache } from "react";
+import type { Row } from "@libsql/client";
 import {
   missions,
   scoreRules,
@@ -8,107 +9,97 @@ import {
   getMission,
   getMissionTitle,
 } from "./data";
-import { createServerSupabaseClient } from "./supabase/server";
+import { db } from "./db";
+
+function asStr(value: unknown, fallback = ""): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return fallback;
+  return String(value);
+}
+
+function asNullableStr(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" ? value : String(value);
+}
+
+function asNum(value: unknown, fallback = 0): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : fallback;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function asNullableNum(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function asBool(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "bigint") return value !== BigInt(0);
+  if (typeof value === "string") return value !== "" && value !== "0" && value.toLowerCase() !== "false";
+  return false;
+}
+
+function parseJsonArray<T>(value: unknown): T[] | null {
+  if (Array.isArray(value)) return value as T[];
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? (parsed as T[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function placeholders(count: number): string {
+  return Array(count).fill("?").join(", ");
+}
 
 // One creator lookup per request, shared across every creator-scoped query.
 // A creator page (e.g. profile) calls several repository functions that each
-// used to look the creator up by user_id separately — that's N Supabase
-// round-trips for the same row. cache() collapses them into one. Selects the
-// superset of columns those callers need.
+// used to look the creator up by user_id separately — that's N DB round-trips
+// for the same row. cache() collapses them into one. Selects the superset of
+// columns those callers need.
 const getCreatorRecord = cache(async (userId: string) => {
-  const supabase = createServerSupabaseClient();
-  const { data, error } = await supabase
-    .from("creators")
-    .select("id, display_name, tiktok_handle, tiktok_username, tiktok_avatar_url, tiktok_verified_at")
-    .eq("user_id", userId)
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-  if (error) throw error;
-  return data as {
-    id: string;
-    display_name: string;
-    tiktok_handle: string;
-    tiktok_username: string | null;
-    tiktok_avatar_url: string | null;
-    tiktok_verified_at: string | null;
-  } | null;
+  const res = await db.execute({
+    sql: `SELECT id, display_name, tiktok_handle, tiktok_username, tiktok_avatar_url,
+                 tiktok_verified_at, spotify_display_name, spotify_connected_at
+          FROM creators
+          WHERE user_id = ?
+          ORDER BY created_at ASC
+          LIMIT 1`,
+    args: [userId],
+  });
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    id: asStr(row.id),
+    display_name: asStr(row.display_name),
+    tiktok_handle: asStr(row.tiktok_handle),
+    tiktok_username: asNullableStr(row.tiktok_username),
+    tiktok_avatar_url: asNullableStr(row.tiktok_avatar_url),
+    tiktok_verified_at: asNullableStr(row.tiktok_verified_at),
+    spotify_display_name: asNullableStr(row.spotify_display_name),
+    spotify_connected_at: asNullableStr(row.spotify_connected_at),
+  };
 });
 
-type BrandRow = {
-  name: string;
-};
+type MissionStatusRaw = "draft" | "live" | "closed" | "rejected";
+type SubmissionStatusRaw = "submitted" | "in_review" | "approved" | "needs_fix" | "rejected";
+type WalletStatusRaw = "pending" | "available" | "paid" | "reversed";
 
-type MissionRow = {
-  id: string;
-  title: string;
-  brief: string;
-  reward_pool_cents: number;
-  payout_per_3_submissions_cents: number | null;
-  deadline: string;
-  status: "draft" | "live" | "closed" | "rejected";
-  required_hashtag: string;
-  required_sound: string | null;
-  minimum_views: number;
-  views_per_submission: number | null;
-  disclosure_required: boolean;
-  funded_at?: string | null;
-  approved_at?: string | null;
-  deposit_reference?: string | null;
-  rejection_reason?: string | null;
-  rejected_at?: string | null;
-  rules: string[] | null;
-  minimum_follower_count?: number | null;
-  payout_tiers?: { min_views: number; payout_per_3_cents: number }[] | null;
-  brands: BrandRow | BrandRow[] | null;
-};
-
-type CreatorRow = {
-  id?: string;
-  display_name: string;
-  tiktok_handle: string;
-  tiktok_verification_code?: string | null;
-  tiktok_verified_at?: string | null;
-  tiktok_username?: string | null;
-  tiktok_avatar_url?: string | null;
-};
-
-type SubmissionScoreRow = {
-  composite: number;
-};
-
-type SubmissionMetricsRow = {
-  views: number;
-  likes: number;
-  comments: number;
-  shares: number;
-  saves: number | null;
-};
-
-type SubmissionRow = {
-  id: string;
-  mission_id: string;
-  creator_id: string;
-  tiktok_url: string;
-  status: "submitted" | "in_review" | "approved" | "needs_fix" | "rejected";
-  hashtag_ok: boolean;
-  sound_ok: boolean;
-  disclosure_ok: boolean;
-  deadline_ok: boolean;
-  public_video_ok: boolean;
-  reward_cents: number;
-  creators: CreatorRow | CreatorRow[] | null;
-  submission_scores: SubmissionScoreRow[] | null;
-  submission_metrics: SubmissionMetricsRow[] | null;
-  missions?: { title: string; brands: { name: string } | { name: string }[] | null } | { title: string; brands: { name: string } | { name: string }[] | null }[] | null;
-};
-
-type WalletTransactionRow = {
-  id: string;
-  amount_cents: number;
-  status: "pending" | "available" | "paid" | "reversed";
-  label: string;
-};
+type PayoutTierRow = { min_views: number; payout_per_3_cents: number };
 
 function formatMoney(cents: number) {
   return `₦${Math.round(cents / 100).toLocaleString()}`;
@@ -124,40 +115,49 @@ function formatViews(views: number) {
   return views.toLocaleString();
 }
 
-function first<T>(value: T | T[] | null | undefined) {
-  if (Array.isArray(value)) return value[0];
-  return value;
-}
-
-function missionStatus(status: MissionRow["status"]) {
+function missionStatus(status: MissionStatusRaw) {
   if (status === "live") return "Live" as const;
   if (status === "closed") return "Closed" as const;
   if (status === "rejected") return "Rejected" as const;
   return "Draft" as const;
 }
 
-function submissionStatus(status: SubmissionRow["status"]) {
+function submissionStatus(status: SubmissionStatusRaw) {
   if (status === "approved") return "Approved" as const;
   if (status === "needs_fix") return "Needs fix" as const;
   if (status === "rejected") return "Rejected" as const;
   return "Pending" as const;
 }
 
-function mapMission(row: MissionRow) {
-  const brand = first(row.brands);
+const MISSION_SELECT = `
+  SELECT m.*, b.name AS brand_name
+  FROM missions m
+  LEFT JOIN brands b ON b.id = m.brand_id
+`;
+
+function mapMission(row: Row) {
+  const deadlineRaw = asStr(row.deadline);
   const deadline = new Intl.DateTimeFormat("en", {
     month: "short",
     day: "numeric",
-  }).format(new Date(row.deadline));
+  }).format(new Date(deadlineRaw));
 
-  // Build payout tiers — prefer the JSONB column, fall back to single fields.
+  const rawTiers = parseJsonArray<PayoutTierRow>(row.payout_tiers);
+  const rawRules = parseJsonArray<string>(row.rules);
+  const payoutPer3Cents = asNum(row.payout_per_3_submissions_cents, 0);
+  const minimumViewsNum = asNum(row.minimum_views, 0);
+  const viewsPerSubNum = asNullableNum(row.views_per_submission);
+  const minVideoSeconds = asNum(row.minimum_video_seconds, 0);
+  const disclosureRequired = asBool(row.disclosure_required);
+
+  // Build payout tiers — prefer the JSON column, fall back to single fields.
   const payoutTiers: { minViews: number; payout: string }[] =
-    row.payout_tiers?.length
-      ? row.payout_tiers
+    rawTiers?.length
+      ? rawTiers
           .slice()
           .sort((a, b) => a.min_views - b.min_views)
           .map((t) => ({ minViews: t.min_views, payout: formatMoney(t.payout_per_3_cents) }))
-      : [{ minViews: row.views_per_submission ?? row.minimum_views, payout: formatMoney(row.payout_per_3_submissions_cents ?? 0) }];
+      : [{ minViews: viewsPerSubNum ?? minimumViewsNum, payout: formatMoney(payoutPer3Cents) }];
 
   const firstTier = payoutTiers[0];
   const lastTier = payoutTiers[payoutTiers.length - 1];
@@ -166,82 +166,143 @@ function mapMission(row: MissionRow) {
       ? `${firstTier.payout} – ${lastTier.payout}`
       : firstTier.payout;
 
+  const requiredHashtag = asStr(row.required_hashtag);
+  const requiredSoundRaw = asNullableStr(row.required_sound);
+
   return {
-    id: row.id,
-    brand: brand?.name ?? "Brand",
-    title: row.title,
-    brief: row.brief,
-    rewardPool: formatMoney(row.reward_pool_cents),
+    id: asStr(row.id),
+    brand: asNullableStr(row.brand_name) ?? "Brand",
+    title: asStr(row.title),
+    brief: asStr(row.brief),
+    rewardPool: formatMoney(asNum(row.reward_pool_cents, 0)),
     payoutPerThreeSubmissions: payoutRange,
     payoutTiers,
     deadline,
-    status: missionStatus(row.status),
+    status: missionStatus(asStr(row.status, "draft") as MissionStatusRaw),
     minimumViews: firstTier.minViews.toLocaleString(),
     viewsPerSubmission: firstTier.minViews.toLocaleString(),
-    requiredHashtag: row.required_hashtag,
-    requiredSound: row.required_sound ?? "Creator choice",
-    minFollowerCount: row.minimum_follower_count ?? null,
+    requiredHashtag,
+    requiredSound: requiredSoundRaw ?? "Creator choice",
+    minFollowerCount: asNullableNum(row.minimum_follower_count),
+    minVideoSeconds,
+    spotifyTrackUrl: asNullableStr(row.spotify_track_url),
+    spotifyTrackId: asNullableStr(row.spotify_track_id),
+    spotifyTrackName: asNullableStr(row.spotify_track_name),
+    spotifyArtistId: asNullableStr(row.spotify_artist_id),
+    spotifyArtistName: asNullableStr(row.spotify_artist_name),
     fundingStatus: row.funded_at ? ("Funded" as const) : ("Pending deposit" as const),
-    depositReference: row.deposit_reference,
-    approvedAt: row.approved_at,
-    rejectionReason: row.rejection_reason ?? null,
-    requirements: row.rules?.length
-      ? row.rules
+    depositReference: asNullableStr(row.deposit_reference),
+    approvedAt: asNullableStr(row.approved_at),
+    rejectionReason: asNullableStr(row.rejection_reason),
+    requirements: rawRules?.length
+      ? rawRules
       : [
-          `Use ${row.required_hashtag}`,
-          row.required_sound ? `Use ${row.required_sound}` : "Creator choice sound",
+          `Use ${requiredHashtag}`,
+          requiredSoundRaw ? `Use ${requiredSoundRaw}` : "Creator choice sound",
           `${firstTier.minViews.toLocaleString()} views required for each submission`,
-          `${formatMoney(row.payout_per_3_submissions_cents ?? 0)} paid per 3 approved submissions`,
-          row.disclosure_required ? "Add paid partnership disclosure" : "Disclosure optional",
+          ...(minVideoSeconds > 0
+            ? [`Video at least ${minVideoSeconds}s long`]
+            : []),
+          `${formatMoney(payoutPer3Cents)} paid per 3 approved submissions`,
+          disclosureRequired ? "Add paid partnership disclosure" : "Disclosure optional",
         ],
   };
 }
 
-function mapSubmission(row: SubmissionRow) {
-  const creator = first(row.creators);
-  const mission = first(row.missions);
-  const brand = mission ? first(mission.brands) : null;
-  const metrics = row.submission_metrics?.[0];
-  const score = row.submission_scores?.[0];
+const SUBMISSION_SELECT = `
+  SELECT
+    s.id,
+    s.mission_id,
+    s.creator_id,
+    s.tiktok_url,
+    s.status,
+    s.hashtag_ok,
+    s.sound_ok,
+    s.disclosure_ok,
+    s.deadline_ok,
+    s.public_video_ok,
+    s.reward_cents,
+    c.display_name AS creator_display_name,
+    c.tiktok_handle AS creator_tiktok_handle,
+    m.title AS mission_title,
+    b.name AS mission_brand_name,
+    sm.views AS metric_views,
+    sm.likes AS metric_likes,
+    sm.comments AS metric_comments,
+    sm.shares AS metric_shares,
+    sm.saves AS metric_saves,
+    sc.composite AS score_composite
+  FROM submissions s
+  LEFT JOIN creators c ON c.id = s.creator_id
+  LEFT JOIN missions m ON m.id = s.mission_id
+  LEFT JOIN brands b ON b.id = m.brand_id
+  LEFT JOIN submission_metrics sm
+    ON sm.id = (
+      SELECT sm2.id
+      FROM submission_metrics sm2
+      WHERE sm2.submission_id = s.id
+      ORDER BY sm2.captured_at DESC
+      LIMIT 1
+    )
+  LEFT JOIN submission_scores sc
+    ON sc.id = (
+      SELECT sc2.id
+      FROM submission_scores sc2
+      WHERE sc2.submission_id = s.id
+      ORDER BY sc2.created_at DESC
+      LIMIT 1
+    )
+`;
+
+function mapSubmission(row: Row) {
+  const hasMetrics = row.metric_views !== null && row.metric_views !== undefined;
+  const viewsNum = asNum(row.metric_views, 0);
+  const likesNum = asNum(row.metric_likes, 0);
+  const commentsNum = asNum(row.metric_comments, 0);
+  const sharesNum = asNum(row.metric_shares, 0);
+  const savesNum = asNum(row.metric_saves, 0);
+
   const engagement =
-    metrics && metrics.views > 0
-      ? `${(((metrics.likes + metrics.comments + metrics.shares + (metrics.saves ?? 0)) / metrics.views) * 100).toFixed(1)}%`
+    hasMetrics && viewsNum > 0
+      ? `${(((likesNum + commentsNum + sharesNum + savesNum) / viewsNum) * 100).toFixed(1)}%`
       : "0.0%";
 
   return {
-    id: row.id,
-    creatorId: row.creator_id,
-    creator: creator?.display_name ?? "Creator",
-    handle: creator?.tiktok_handle ?? "@creator",
-    missionId: row.mission_id,
-    missionTitle: mission?.title ?? "Campaign",
-    missionBrand: brand?.name ?? "Brand",
-    link: row.tiktok_url,
-    views: metrics ? formatViews(metrics.views) : "Pending",
+    id: asStr(row.id),
+    creatorId: asStr(row.creator_id),
+    creator: asNullableStr(row.creator_display_name) ?? "Creator",
+    handle: asNullableStr(row.creator_tiktok_handle) ?? "@creator",
+    missionId: asStr(row.mission_id),
+    missionTitle: asNullableStr(row.mission_title) ?? "Campaign",
+    missionBrand: asNullableStr(row.mission_brand_name) ?? "Brand",
+    link: asStr(row.tiktok_url),
+    views: hasMetrics ? formatViews(viewsNum) : "Pending",
     engagement,
-    score: score?.composite ?? 0,
-    reward: formatMoney(row.reward_cents),
-    status: submissionStatus(row.status),
+    score: asNum(row.score_composite, 0),
+    reward: formatMoney(asNum(row.reward_cents, 0)),
+    status: submissionStatus(asStr(row.status, "submitted") as SubmissionStatusRaw),
     checks: {
-      hashtag: row.hashtag_ok,
-      sound: row.sound_ok,
-      disclosure: row.disclosure_ok,
-      deadline: row.deadline_ok,
+      hashtag: asBool(row.hashtag_ok),
+      sound: asBool(row.sound_ok),
+      disclosure: asBool(row.disclosure_ok),
+      deadline: asBool(row.deadline_ok),
     },
   };
 }
 
-function mapWalletTransaction(row: WalletTransactionRow) {
+function mapWalletTransaction(row: Row) {
+  const status = asStr(row.status, "pending") as WalletStatusRaw;
+  const amountCents = asNum(row.amount_cents, 0);
   return {
-    id: row.id,
-    label: row.label,
-    amount: formatMoney(row.amount_cents),
-    amountCents: row.amount_cents,
-    status: row.status.charAt(0).toUpperCase() + row.status.slice(1),
+    id: asStr(row.id),
+    label: asStr(row.label),
+    amount: formatMoney(amountCents),
+    amountCents,
+    status: status.charAt(0).toUpperCase() + status.slice(1),
   };
 }
 
-async function trySupabase<T>(query: () => Promise<T>) {
+async function tryDb<T>(query: () => Promise<T>) {
   try {
     return await query();
   } catch {
@@ -254,36 +315,27 @@ export async function listDashboardStats() {
 }
 
 export async function listMissions(ownerUserId?: string) {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-
+  const rows = await tryDb(async () => {
     if (ownerUserId) {
-      const { data: brandRows, error: brandError } = await supabase
-        .from("brands")
-        .select("id")
-        .eq("owner_user_id", ownerUserId);
+      const brandRes = await db.execute({
+        sql: "SELECT id FROM brands WHERE owner_user_id = ?",
+        args: [ownerUserId],
+      });
+      const brandIds = brandRes.rows.map((row) => asStr(row.id));
+      if (brandIds.length === 0) return [] as Row[];
 
-      if (brandError) throw brandError;
-      const brandIds = (brandRows ?? []).map((row) => row.id as string);
-      if (brandIds.length === 0) return [];
-
-      const { data, error } = await supabase
-        .from("missions")
-        .select("*, brands(name)")
-        .in("brand_id", brandIds)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      return data as MissionRow[];
+      const res = await db.execute({
+        sql: `${MISSION_SELECT} WHERE m.brand_id IN (${placeholders(brandIds.length)}) ORDER BY m.created_at DESC`,
+        args: brandIds,
+      });
+      return res.rows;
     }
 
-    const { data, error } = await supabase
-      .from("missions")
-      .select("*, brands(name)")
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    return data as MissionRow[];
+    const res = await db.execute({
+      sql: `${MISSION_SELECT} ORDER BY m.created_at DESC`,
+      args: [],
+    });
+    return res.rows;
   });
 
   if (rows === null) return ownerUserId ? [] : missions;
@@ -291,86 +343,81 @@ export async function listMissions(ownerUserId?: string) {
 }
 
 export async function listBrandWalletTransactions(ownerUserId: string) {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data: brands, error: brandError } = await supabase
-      .from("brands")
-      .select("id")
-      .eq("owner_user_id", ownerUserId)
-      .order("created_at", { ascending: true })
-      .limit(1);
+  const rows = await tryDb(async () => {
+    const brandRes = await db.execute({
+      sql: "SELECT id FROM brands WHERE owner_user_id = ? ORDER BY created_at ASC LIMIT 1",
+      args: [ownerUserId],
+    });
+    const brand = brandRes.rows[0];
+    if (!brand) return [] as Row[];
 
-    if (brandError) throw brandError;
-    const brand = brands?.[0];
-    if (!brand) return [];
-
-    const { data, error } = await supabase
-      .from("brand_wallet_transactions")
-      .select("id, amount_cents, type, status, label, created_at")
-      .eq("brand_id", brand.id)
-      .order("created_at", { ascending: false })
-      .limit(50);
-
-    if (error) throw error;
-    return data as Array<{ id: string; amount_cents: number; type: string; status: string; label: string | null; created_at: string }>;
+    const res = await db.execute({
+      sql: `SELECT id, amount_cents, type, status, label, created_at
+            FROM brand_wallet_transactions
+            WHERE brand_id = ?
+            ORDER BY created_at DESC
+            LIMIT 50`,
+      args: [asStr(brand.id)],
+    });
+    return res.rows;
   });
 
   return (rows ?? []).map((row) => {
+    const type = asStr(row.type);
     const label =
-      row.label ??
-      (row.type === "deposit" ? "Deposit" : row.type === "campaign_funding" ? "Campaign allocation" : row.type === "refund" ? "Campaign refund" : row.type);
-    const positive = row.amount_cents >= 0;
+      asNullableStr(row.label) ??
+      (type === "deposit"
+        ? "Deposit"
+        : type === "campaign_funding"
+          ? "Campaign allocation"
+          : type === "refund"
+            ? "Campaign refund"
+            : type);
+    const amountCents = asNum(row.amount_cents, 0);
+    const positive = amountCents >= 0;
     return {
-      id: row.id,
+      id: asStr(row.id),
       label,
-      type: row.type,
-      status: row.status,
-      amountCents: row.amount_cents,
-      amount: (positive ? "+" : "−") + formatMoney(Math.abs(row.amount_cents)),
+      type,
+      status: asStr(row.status),
+      amountCents,
+      amount: (positive ? "+" : "−") + formatMoney(Math.abs(amountCents)),
       positive,
-      date: new Intl.DateTimeFormat("en", { day: "numeric", month: "short", year: "numeric" }).format(new Date(row.created_at)),
+      date: new Intl.DateTimeFormat("en", { day: "numeric", month: "short", year: "numeric" }).format(
+        new Date(asStr(row.created_at)),
+      ),
     };
   });
 }
 
 export async function getBrandWalletBalance(ownerUserId: string) {
-  const row = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data: brands, error: brandError } = await supabase
-      .from("brands")
-      .select("id")
-      .eq("owner_user_id", ownerUserId)
-      .order("created_at", { ascending: true })
-      .limit(1);
-
-    if (brandError) throw brandError;
-    const brand = brands?.[0];
+  const row = await tryDb(async () => {
+    const brandRes = await db.execute({
+      sql: "SELECT id FROM brands WHERE owner_user_id = ? ORDER BY created_at ASC LIMIT 1",
+      args: [ownerUserId],
+    });
+    const brand = brandRes.rows[0];
     if (!brand) return 0;
 
-    const { data, error } = await supabase
-      .from("brand_wallet_transactions")
-      .select("amount_cents")
-      .eq("brand_id", brand.id)
-      .eq("status", "completed");
-
-    if (error) throw error;
-    return (data ?? []).reduce((sum, item) => sum + item.amount_cents, 0);
+    const res = await db.execute({
+      sql: `SELECT COALESCE(SUM(amount_cents), 0) AS balance_cents
+            FROM brand_wallet_transactions
+            WHERE brand_id = ? AND status = 'completed'`,
+      args: [asStr(brand.id)],
+    });
+    return asNum(res.rows[0]?.balance_cents, 0);
   });
 
   return formatMoney(row ?? 0);
 }
 
 export async function listLiveMissions() {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("missions")
-      .select("*, brands(name)")
-      .eq("status", "live")
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    return data as MissionRow[];
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `${MISSION_SELECT} WHERE m.status = 'live' ORDER BY m.created_at DESC`,
+      args: [],
+    });
+    return res.rows;
   });
 
   // Only fall back to demo data when the query itself failed (rows === null).
@@ -380,48 +427,55 @@ export async function listLiveMissions() {
 }
 
 export async function findMission(id: string) {
-  const row = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("missions")
-      .select("*, brands(name)")
-      .eq("id", id)
-      .eq("status", "live")
-      .maybeSingle();
-
-    if (error) throw error;
-    return data as MissionRow | null;
+  const row = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `${MISSION_SELECT} WHERE m.id = ? AND m.status = 'live' LIMIT 1`,
+      args: [id],
+    });
+    return res.rows[0] ?? null;
   });
 
   return row ? mapMission(row) : getMission(id);
 }
 
-export async function findMissionForOps(id: string) {
-  const row = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("missions")
-      .select("*, brands(name)")
-      .eq("id", id)
-      .maybeSingle();
+export async function findMissionForBrand(id: string, ownerUserId: string) {
+  const row = await tryDb(async () => {
+    const brandRes = await db.execute({
+      sql: "SELECT id FROM brands WHERE owner_user_id = ?",
+      args: [ownerUserId],
+    });
+    const brandIds = brandRes.rows.map((b) => asStr(b.id));
+    if (brandIds.length === 0) return null;
 
-    if (error) throw error;
-    return data as MissionRow | null;
+    const res = await db.execute({
+      sql: `${MISSION_SELECT} WHERE m.id = ? AND m.brand_id IN (${placeholders(brandIds.length)}) LIMIT 1`,
+      args: [id, ...brandIds],
+    });
+    return res.rows[0] ?? null;
+  });
+
+  return row ? mapMission(row) : null;
+}
+
+export async function findMissionForOps(id: string) {
+  const row = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `${MISSION_SELECT} WHERE m.id = ? LIMIT 1`,
+      args: [id],
+    });
+    return res.rows[0] ?? null;
   });
 
   return row ? mapMission(row) : getMission(id);
 }
 
 export async function listSubmissions() {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("submissions")
-      .select("*, creators(display_name, tiktok_handle), submission_metrics(views, likes, comments, shares, saves), submission_scores(composite)")
-      .order("submitted_at", { ascending: false });
-
-    if (error) throw error;
-    return data as SubmissionRow[];
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `${SUBMISSION_SELECT} ORDER BY s.submitted_at DESC`,
+      args: [],
+    });
+    return res.rows;
   });
 
   // Same reasoning as listLiveMissions: only fall back to mock data when the
@@ -431,54 +485,57 @@ export async function listSubmissions() {
 }
 
 export async function listMissionSubmissions(missionId: string) {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("submissions")
-      .select("*, creators(display_name, tiktok_handle), submission_metrics(views, likes, comments, shares, saves), submission_scores(composite)")
-      .eq("mission_id", missionId)
-      .order("submitted_at", { ascending: false });
-
-    if (error) throw error;
-    return data as SubmissionRow[];
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `${SUBMISSION_SELECT} WHERE s.mission_id = ? ORDER BY s.submitted_at DESC`,
+      args: [missionId],
+    });
+    return res.rows;
   });
 
   return rows ? rows.map(mapSubmission) : submissions.filter((submission) => submission.missionId === missionId);
 }
 
 export async function listCreatorSubmissions(userId: string) {
-  const rows = await trySupabase(async () => {
+  const rows = await tryDb(async () => {
     const creator = await getCreatorRecord(userId);
-    if (!creator) return [] as SubmissionRow[];
+    if (!creator) return [] as Row[];
 
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("submissions")
-      .select("*, creators(display_name, tiktok_handle), missions(title, brands(name)), submission_metrics(views, likes, comments, shares, saves), submission_scores(composite)")
-      .eq("creator_id", creator.id)
-      .order("submitted_at", { ascending: false });
-
-    if (error) throw error;
-    return data as SubmissionRow[];
+    const res = await db.execute({
+      sql: `${SUBMISSION_SELECT} WHERE s.creator_id = ? ORDER BY s.submitted_at DESC`,
+      args: [creator.id],
+    });
+    return res.rows;
   });
 
   return rows ? rows.map(mapSubmission) : submissions;
 }
 
 export async function findSubmission(id: string) {
-  const row = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("submissions")
-      .select("*, creators(display_name, tiktok_handle), submission_metrics(views, likes, comments, shares, saves), submission_scores(composite)")
-      .eq("id", id)
-      .maybeSingle();
-
-    if (error) throw error;
-    return data as SubmissionRow | null;
+  const row = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `${SUBMISSION_SELECT} WHERE s.id = ? LIMIT 1`,
+      args: [id],
+    });
+    return res.rows[0] ?? null;
   });
 
   return row ? mapSubmission(row) : submissions.find((submission) => submission.id === id) ?? null;
+}
+
+export async function findSubmissionForCreator(id: string, userId: string) {
+  const row = await tryDb(async () => {
+    const creator = await getCreatorRecord(userId);
+    if (!creator) return null;
+
+    const res = await db.execute({
+      sql: `${SUBMISSION_SELECT} WHERE s.id = ? AND s.creator_id = ? LIMIT 1`,
+      args: [id, creator.id],
+    });
+    return res.rows[0] ?? null;
+  });
+
+  return row ? mapSubmission(row) : null;
 }
 
 export async function findSubmissionForAdmin(id: string) {
@@ -494,19 +551,18 @@ export async function listWalletTransactions() {
 }
 
 export async function listCreatorWalletTransactions(userId: string) {
-  const rows = await trySupabase(async () => {
+  const rows = await tryDb(async () => {
     const creator = await getCreatorRecord(userId);
-    if (!creator) return [] as WalletTransactionRow[];
+    if (!creator) return [] as Row[];
 
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("wallet_transactions")
-      .select("id, amount_cents, status, label")
-      .eq("creator_id", creator.id)
-      .order("created_at", { ascending: false });
-
-    if (error) throw error;
-    return data as WalletTransactionRow[];
+    const res = await db.execute({
+      sql: `SELECT id, amount_cents, status, label
+            FROM wallet_transactions
+            WHERE creator_id = ?
+            ORDER BY created_at DESC`,
+      args: [creator.id],
+    });
+    return res.rows;
   });
 
   return rows
@@ -538,23 +594,19 @@ export async function getCreatorWalletSummary(userId: string) {
 }
 
 export async function missionTitle(id: string) {
-  const title = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("missions")
-      .select("title")
-      .eq("id", id)
-      .maybeSingle();
-
-    if (error) throw error;
-    return data?.title as string | undefined;
+  const title = await tryDb(async () => {
+    const res = await db.execute({
+      sql: "SELECT title FROM missions WHERE id = ? LIMIT 1",
+      args: [id],
+    });
+    return asNullableStr(res.rows[0]?.title) ?? undefined;
   });
 
   return title ?? getMissionTitle(id);
 }
 
 export async function getCreatorProfile(userId: string) {
-  const row = await trySupabase(() => getCreatorRecord(userId));
+  const row = await tryDb(() => getCreatorRecord(userId));
 
   return row
     ? {
@@ -564,8 +616,36 @@ export async function getCreatorProfile(userId: string) {
         tiktokUsername: row.tiktok_username,
         tiktokAvatarUrl: row.tiktok_avatar_url,
         verifiedAt: row.tiktok_verified_at,
+        spotifyConnected: Boolean(row.spotify_connected_at),
+        spotifyDisplayName: row.spotify_display_name,
       }
     : null;
+}
+
+// Spotify state the campaign page needs for the logged-in creator: whether they
+// have connected Spotify at all, and whether they've already done this mission's
+// follow action. Returns nulls for non-creators / not-logged-in.
+export async function getCreatorSpotifyMissionState(userId: string, missionId: string) {
+  return (
+    (await tryDb(async () => {
+      const creatorRes = await db.execute({
+        sql: "SELECT id, spotify_connected_at FROM creators WHERE user_id = ? LIMIT 1",
+        args: [userId],
+      });
+      const creator = creatorRes.rows[0];
+      if (!creator) return { connected: false, followed: false };
+
+      const connected = Boolean(creator.spotify_connected_at);
+      if (!connected) return { connected: false, followed: false };
+
+      const actionRes = await db.execute({
+        sql: "SELECT id FROM spotify_campaign_actions WHERE mission_id = ? AND creator_id = ? LIMIT 1",
+        args: [missionId, asStr(creator.id)],
+      });
+
+      return { connected: true, followed: actionRes.rows.length > 0 };
+    })) ?? { connected: false, followed: false }
+  );
 }
 
 function startOfCurrentMonth() {
@@ -573,147 +653,146 @@ function startOfCurrentMonth() {
   return new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
 }
 
-type AdminCreatorRow = {
-  id: string;
-  email: string;
-  creators: { display_name: string; tiktok_handle: string; tiktok_verified_at: string | null } | { display_name: string; tiktok_handle: string; tiktok_verified_at: string | null }[] | null;
-};
-
 // Counts by users.role so this matches getAdminSignupStats — the creators/brands
 // profile tables are only populated once a user completes onboarding (links
 // TikTok, creates a mission, etc.), so counting those tables directly used to
 // silently hide signed-up users who hadn't finished setup yet.
 export async function listAdminCreators() {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("users")
-      .select("id, email, creators(display_name, tiktok_handle, tiktok_verified_at)")
-      .eq("role", "creator")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (error) throw error;
-    return data as AdminCreatorRow[];
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `SELECT u.id, u.email, c.display_name, c.tiktok_handle, c.tiktok_verified_at
+            FROM users u
+            LEFT JOIN creators c ON c.user_id = u.id
+            WHERE u.role = 'creator'
+            ORDER BY u.created_at DESC
+            LIMIT 100`,
+      args: [],
+    });
+    return res.rows;
   });
 
   return (rows ?? []).map((row) => {
-    const profile = first(row.creators);
+    const email = asStr(row.email);
+    const displayName = asNullableStr(row.display_name);
+    const tiktokHandle = asNullableStr(row.tiktok_handle);
+    const verifiedAt = asNullableStr(row.tiktok_verified_at);
+    const hasProfile = displayName !== null || tiktokHandle !== null;
     return {
-      id: row.id,
-      name: profile?.display_name ?? row.email.split("@")[0],
-      handle: profile?.tiktok_handle ?? "—",
-      kyc: profile?.tiktok_verified_at ? "Verified" : "Not started",
-      kycColor: (profile?.tiktok_verified_at ? "green" : "gray") as "green" | "gray",
-      status: profile ? "Active" : "Pending setup",
-      statusColor: (profile ? "green" : "orange") as "green" | "orange",
+      id: asStr(row.id),
+      name: displayName ?? email.split("@")[0],
+      handle: tiktokHandle ?? "—",
+      kyc: verifiedAt ? "Verified" : "Not started",
+      kycColor: (verifiedAt ? "green" : "gray") as "green" | "gray",
+      status: hasProfile ? "Active" : "Pending setup",
+      statusColor: (hasProfile ? "green" : "orange") as "green" | "orange",
     };
   });
 }
 
-type AdminBrandRow = {
-  id: string;
-  email: string;
-  brands: { name: string; category: string | null } | { name: string; category: string | null }[] | null;
-};
-
 export async function listAdminBrands() {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("users")
-      .select("id, email, brands(name, category)")
-      .eq("role", "brand")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (error) throw error;
-    return data as AdminBrandRow[];
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `SELECT u.id, u.email, b.name, b.category
+            FROM users u
+            LEFT JOIN brands b ON b.owner_user_id = u.id
+            WHERE u.role = 'brand'
+            ORDER BY u.created_at DESC
+            LIMIT 100`,
+      args: [],
+    });
+    return res.rows;
   });
 
   return (rows ?? []).map((row) => {
-    const profile = first(row.brands);
+    const email = asStr(row.email);
+    const brandName = asNullableStr(row.name);
+    const category = asNullableStr(row.category);
+    const hasProfile = brandName !== null;
     return {
-      id: row.id,
-      name: profile?.name ?? row.email.split("@")[0],
-      industry: profile?.category ?? "—",
-      status: profile ? "Active" : "Pending setup",
-      statusColor: (profile ? "green" : "orange") as "green" | "orange",
+      id: asStr(row.id),
+      name: brandName ?? email.split("@")[0],
+      industry: category ?? "—",
+      status: hasProfile ? "Active" : "Pending setup",
+      statusColor: (hasProfile ? "green" : "orange") as "green" | "orange",
     };
   });
 }
 
 export async function getPlatformWalletStats() {
-  const result = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
+  const result = await tryDb(async () => {
     const monthStart = startOfCurrentMonth();
 
-    const [{ data: brandTxns }, { data: creatorTxns }, { data: allBrandTxns }] = await Promise.all([
-      supabase
-        .from("brand_wallet_transactions")
-        .select("amount_cents, type, status")
-        .gte("created_at", monthStart),
-      supabase
-        .from("wallet_transactions")
-        .select("amount_cents, status")
-        .gte("created_at", monthStart),
+    // Use SQLite datetime() on both sides so 'YYYY-MM-DD HH:MM:SS' (from
+    // DEFAULT CURRENT_TIMESTAMP) and ISO-8601 'YYYY-MM-DDTHH:MM:SS.sssZ' compare
+    // consistently in UTC.
+    const [brandRes, creatorRes, allBrandRes] = await Promise.all([
+      db.execute({
+        sql: `SELECT COALESCE(SUM(amount_cents), 0) AS deposits
+              FROM brand_wallet_transactions
+              WHERE type = 'deposit'
+                AND status = 'completed'
+                AND datetime(created_at) >= datetime(?)`,
+        args: [monthStart],
+      }),
+      db.execute({
+        sql: `SELECT COALESCE(SUM(amount_cents), 0) AS paid_to_creators
+              FROM wallet_transactions
+              WHERE status = 'paid'
+                AND datetime(created_at) >= datetime(?)`,
+        args: [monthStart],
+      }),
       // Float is a running balance, so it must sum every completed brand
       // transaction ever — not just this month's. A month-to-date float
       // double-counts campaign debits against deposits made in prior months.
-      supabase
-        .from("brand_wallet_transactions")
-        .select("amount_cents, status")
-        .eq("status", "completed"),
+      db.execute({
+        sql: `SELECT COALESCE(SUM(amount_cents), 0) AS brand_float
+              FROM brand_wallet_transactions
+              WHERE status = 'completed'`,
+        args: [],
+      }),
     ]);
 
-    const deposits = (brandTxns ?? [])
-      .filter((t) => t.type === "deposit" && t.status === "completed")
-      .reduce((sum, t) => sum + t.amount_cents, 0);
-
-    const paidToCreators = (creatorTxns ?? [])
-      .filter((t) => t.status === "paid")
-      .reduce((sum, t) => sum + t.amount_cents, 0);
-
-    const brandFloat = (allBrandTxns ?? []).reduce((sum, t) => sum + t.amount_cents, 0);
+    const deposits = asNum(brandRes.rows[0]?.deposits, 0);
+    const paidToCreators = asNum(creatorRes.rows[0]?.paid_to_creators, 0);
+    const brandFloat = asNum(allBrandRes.rows[0]?.brand_float, 0);
 
     return { deposits, paidToCreators, float: Math.max(0, brandFloat) };
   });
 
-  const stats = result ?? { deposits: 0, paidToCreators: 0, float: 0 };
+  const walletStats = result ?? { deposits: 0, paidToCreators: 0, float: 0 };
   return {
-    depositsLabel: formatMoney(stats.deposits),
-    paidToCreatorsLabel: formatMoney(stats.paidToCreators),
-    floatLabel: formatMoney(stats.float),
+    depositsLabel: formatMoney(walletStats.deposits),
+    paidToCreatorsLabel: formatMoney(walletStats.paidToCreators),
+    floatLabel: formatMoney(walletStats.float),
   };
 }
 
 export async function listPlatformPayoutQueue() {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("wallet_transactions")
-      .select("id, amount_cents, status, label, creators(display_name, tiktok_handle)")
-      .in("status", ["available", "paid"])
-      .order("created_at", { ascending: false })
-      .limit(20);
-    if (error) throw error;
-    return data as Array<{
-      id: string;
-      amount_cents: number;
-      status: string;
-      label: string | null;
-      creators: CreatorRow | CreatorRow[] | null;
-    }>;
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `SELECT wt.id, wt.amount_cents, wt.status, wt.label,
+                   c.display_name AS creator_display_name,
+                   c.tiktok_handle AS creator_tiktok_handle
+            FROM wallet_transactions wt
+            LEFT JOIN creators c ON c.id = wt.creator_id
+            WHERE wt.status IN ('available', 'paid')
+            ORDER BY wt.created_at DESC
+            LIMIT 20`,
+      args: [],
+    });
+    return res.rows;
   });
 
   return (rows ?? []).map((row) => {
-    const creator = first(row.creators);
+    const status = asStr(row.status);
     return {
-      id: row.id,
-      handle: creator?.tiktok_handle ?? "—",
-      name: creator?.display_name ?? "Creator",
-      amount: formatMoney(row.amount_cents),
-      label: row.label ?? "Reward",
-      state: (row.status === "paid" ? "complete" : "processing") as "processing" | "complete" | "failed",
-      stateLabel: row.status === "paid" ? "Complete" : "Pending payout",
+      id: asStr(row.id),
+      handle: asNullableStr(row.creator_tiktok_handle) ?? "—",
+      name: asNullableStr(row.creator_display_name) ?? "Creator",
+      amount: formatMoney(asNum(row.amount_cents, 0)),
+      label: asNullableStr(row.label) ?? "Reward",
+      state: (status === "paid" ? "complete" : "processing") as "processing" | "complete" | "failed",
+      stateLabel: status === "paid" ? "Complete" : "Pending payout",
     };
   });
 }
@@ -721,42 +800,41 @@ export async function listPlatformPayoutQueue() {
 // Groups pending wallet transactions (i.e. requested withdrawals) by creator,
 // with the bank details the admin needs to send the payout.
 export async function listWithdrawalRequests() {
-  const result = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("wallet_transactions")
-      .select("amount_cents, creator_id, creators(display_name, tiktok_handle)")
-      .eq("status", "pending");
-    if (error) throw error;
+  const result = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `SELECT wt.amount_cents, wt.creator_id,
+                   c.display_name AS creator_display_name,
+                   c.tiktok_handle AS creator_tiktok_handle
+            FROM wallet_transactions wt
+            LEFT JOIN creators c ON c.id = wt.creator_id
+            WHERE wt.status = 'pending'`,
+      args: [],
+    });
 
-    const rows = (data ?? []) as Array<{
-      amount_cents: number;
-      creator_id: string;
-      creators: CreatorRow | CreatorRow[] | null;
-    }>;
-    if (rows.length === 0) return [];
+    if (res.rows.length === 0) return [];
 
     const byCreator = new Map<string, { name: string; handle: string; total: number }>();
-    for (const row of rows) {
-      const creator = first(row.creators);
-      const current = byCreator.get(row.creator_id) ?? {
-        name: creator?.display_name ?? "Creator",
-        handle: creator?.tiktok_handle ?? "—",
+    for (const row of res.rows) {
+      const creatorId = asStr(row.creator_id);
+      const current = byCreator.get(creatorId) ?? {
+        name: asNullableStr(row.creator_display_name) ?? "Creator",
+        handle: asNullableStr(row.creator_tiktok_handle) ?? "—",
         total: 0,
       };
-      current.total += row.amount_cents;
-      byCreator.set(row.creator_id, current);
+      current.total += asNum(row.amount_cents, 0);
+      byCreator.set(creatorId, current);
     }
 
     const creatorIds = [...byCreator.keys()];
-    const { data: profiles, error: profileError } = await supabase
-      .from("creator_payout_profiles")
-      .select("creator_id, bank_name, bank_code, account_number, account_name")
-      .in("creator_id", creatorIds);
-    if (profileError) throw profileError;
+    const profileRes = await db.execute({
+      sql: `SELECT creator_id, bank_name, bank_code, account_number, account_name
+            FROM creator_payout_profiles
+            WHERE creator_id IN (${placeholders(creatorIds.length)})`,
+      args: creatorIds,
+    });
 
     const bankByCreator = new Map(
-      (profiles ?? []).map((p) => [p.creator_id as string, p]),
+      profileRes.rows.map((p) => [asStr(p.creator_id), p]),
     );
 
     return creatorIds.map((id) => {
@@ -767,9 +845,9 @@ export async function listWithdrawalRequests() {
         name: group.name,
         handle: group.handle,
         amountLabel: formatMoney(group.total),
-        bankName: (bank?.bank_name as string) ?? "—",
-        accountNumber: (bank?.account_number as string) ?? "—",
-        accountName: (bank?.account_name as string) ?? "—",
+        bankName: asNullableStr(bank?.bank_name) ?? "—",
+        accountNumber: asNullableStr(bank?.account_number) ?? "—",
+        accountName: asNullableStr(bank?.account_name) ?? "—",
       };
     });
   });
@@ -778,16 +856,23 @@ export async function listWithdrawalRequests() {
 }
 
 export async function getAdminSignupStats() {
-  const result = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const [{ count: creatorCount }, { count: brandCount }] = await Promise.all([
-      supabase.from("users").select("*", { count: "exact", head: true }).eq("role", "creator"),
-      supabase.from("users").select("*", { count: "exact", head: true }).eq("role", "brand"),
+  const result = await tryDb(async () => {
+    const [creatorRes, brandRes] = await Promise.all([
+      db.execute({
+        sql: "SELECT COUNT(*) AS count FROM users WHERE role = 'creator'",
+        args: [],
+      }),
+      db.execute({
+        sql: "SELECT COUNT(*) AS count FROM users WHERE role = 'brand'",
+        args: [],
+      }),
     ]);
+    const creatorCount = asNum(creatorRes.rows[0]?.count, 0);
+    const brandCount = asNum(brandRes.rows[0]?.count, 0);
     return {
-      creatorCount: creatorCount ?? 0,
-      brandCount: brandCount ?? 0,
-      total: (creatorCount ?? 0) + (brandCount ?? 0),
+      creatorCount,
+      brandCount,
+      total: creatorCount + brandCount,
     };
   });
 
@@ -795,74 +880,85 @@ export async function getAdminSignupStats() {
 }
 
 export async function listRejectedSubmissionsForDisputes() {
-  const rows = await trySupabase(async () => {
-    const supabase = createServerSupabaseClient();
-    const { data, error } = await supabase
-      .from("submissions")
-      .select("id, creators(display_name, tiktok_handle), missions(title, brands(name)), submission_reviews(reason, decision)")
-      .eq("status", "rejected")
-      .order("submitted_at", { ascending: false })
-      .limit(20);
-    if (error) throw error;
-    return data as Array<{
-      id: string;
-      creators: CreatorRow | CreatorRow[] | null;
-      missions: { title: string; brands: { name: string } | { name: string }[] | null } | { title: string; brands: { name: string } | { name: string }[] | null }[] | null;
-      submission_reviews: { reason: string | null; decision: string } | { reason: string | null; decision: string }[] | null;
-    }>;
+  const rows = await tryDb(async () => {
+    const res = await db.execute({
+      sql: `SELECT
+              s.id,
+              c.display_name AS creator_display_name,
+              c.tiktok_handle AS creator_tiktok_handle,
+              m.title AS mission_title,
+              b.name AS mission_brand_name,
+              sr.reason AS review_reason
+            FROM submissions s
+            LEFT JOIN creators c ON c.id = s.creator_id
+            LEFT JOIN missions m ON m.id = s.mission_id
+            LEFT JOIN brands b ON b.id = m.brand_id
+            LEFT JOIN submission_reviews sr
+              ON sr.id = (
+                SELECT sr2.id
+                FROM submission_reviews sr2
+                WHERE sr2.submission_id = s.id
+                ORDER BY sr2.created_at DESC
+                LIMIT 1
+              )
+            WHERE s.status = 'rejected'
+            ORDER BY s.submitted_at DESC
+            LIMIT 20`,
+      args: [],
+    });
+    return res.rows;
   });
 
   return (rows ?? []).map((row) => {
-    const creator = first(row.creators);
-    const mission = first(row.missions);
-    const brand = mission ? first(mission.brands) : null;
-    const review = Array.isArray(row.submission_reviews) ? row.submission_reviews[0] : row.submission_reviews;
+    const missionTitleVal = asNullableStr(row.mission_title);
+    const brandName = asNullableStr(row.mission_brand_name);
     return {
-      id: row.id,
-      handle: creator?.tiktok_handle ?? "@creator",
-      name: creator?.display_name ?? "Creator",
-      campaign: mission ? `${mission.title}${brand ? ` · ${brand.name}` : ""}` : "—",
-      reason: review?.reason ?? "No reason recorded.",
+      id: asStr(row.id),
+      handle: asNullableStr(row.creator_tiktok_handle) ?? "@creator",
+      name: asNullableStr(row.creator_display_name) ?? "Creator",
+      campaign: missionTitleVal ? `${missionTitleVal}${brandName ? ` · ${brandName}` : ""}` : "—",
+      reason: asNullableStr(row.review_reason) ?? "No reason recorded.",
     };
   });
 }
 
 export async function getCreatorPayoutReadiness(userId: string) {
-  const row = await trySupabase(async () => {
+  const row = await tryDb(async () => {
     const creator = await getCreatorRecord(userId);
     if (!creator) return null;
 
-    const supabase = createServerSupabaseClient();
-    const [{ data: payout, error: payoutError }, { data: identity, error: identityError }] = await Promise.all([
-      supabase
-        .from("creator_payout_profiles")
-        .select("bank_name, account_number, account_name, verified_at")
-        .eq("creator_id", creator.id)
-        .maybeSingle(),
-      supabase
-        .from("creator_identity_verifications")
-        .select("legal_name, nin, status, verified_at")
-        .eq("creator_id", creator.id)
-        .maybeSingle(),
+    const [payoutRes, identityRes] = await Promise.all([
+      db.execute({
+        sql: `SELECT bank_name, account_number, account_name, verified_at
+              FROM creator_payout_profiles
+              WHERE creator_id = ?
+              LIMIT 1`,
+        args: [creator.id],
+      }),
+      db.execute({
+        sql: `SELECT legal_name, nin, status, verified_at
+              FROM creator_identity_verifications
+              WHERE creator_id = ?
+              LIMIT 1`,
+        args: [creator.id],
+      }),
     ]);
 
-    if (payoutError) throw payoutError;
-    if (identityError) throw identityError;
-
     return {
-      payout,
-      identity,
+      payout: payoutRes.rows[0] ?? null,
+      identity: identityRes.rows[0] ?? null,
     };
   });
 
+  const identityStatus = asNullableStr(row?.identity?.status);
   return {
     bankReady: Boolean(row?.payout),
-    identityReady: row?.identity?.status === "verified" || row?.identity?.status === "pending",
-    bankName: row?.payout?.bank_name,
-    accountName: row?.payout?.account_name,
-    accountNumber: row?.payout?.account_number,
-    legalName: row?.identity?.legal_name,
-    nin: row?.identity?.nin,
-    identityStatus: row?.identity?.status ?? "not_started",
+    identityReady: identityStatus === "verified" || identityStatus === "pending",
+    bankName: asNullableStr(row?.payout?.bank_name) ?? undefined,
+    accountName: asNullableStr(row?.payout?.account_name) ?? undefined,
+    accountNumber: asNullableStr(row?.payout?.account_number) ?? undefined,
+    legalName: asNullableStr(row?.identity?.legal_name) ?? undefined,
+    nin: asNullableStr(row?.identity?.nin) ?? undefined,
+    identityStatus: identityStatus ?? "not_started",
   };
 }
