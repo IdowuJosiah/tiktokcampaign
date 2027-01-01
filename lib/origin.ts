@@ -19,3 +19,10 @@ export function getAppOrigin(requestOrigin?: string | null): string {
     "http://localhost:3000"
   );
 }
+
+// Builds an absolute URL on the public origin for redirects. Behind Render's
+// proxy request.url carries the internal host (localhost:10000), so it must not
+// be used as the base for anything sent back to the browser.
+export function getAppUrl(path: string, requestUrl: string): URL {
+  return new URL(path, getAppOrigin(new URL(requestUrl).origin));
+}

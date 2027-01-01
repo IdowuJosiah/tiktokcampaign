@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { getAppOrigin } from "@/lib/origin";
+import { getAppOrigin, getAppUrl } from "@/lib/origin";
 import { exchangeCodeForAccessToken, fetchTikTokUserInfo } from "@/lib/tiktok";
 
 export async function GET(request: NextRequest) {
@@ -22,16 +22,16 @@ export async function GET(request: NextRequest) {
 
   if (providerError) {
     console.error("TikTok OAuth provider error:", providerError);
-    return NextResponse.redirect(new URL(errorDest, request.url));
+    return NextResponse.redirect(getAppUrl(errorDest, request.url));
   }
 
   if (!code || !state || !expectedState || !codeVerifier || state !== expectedState) {
-    return NextResponse.redirect(new URL(errorDest, request.url));
+    return NextResponse.redirect(getAppUrl(errorDest, request.url));
   }
 
   const session = await getAppSession();
   if (!session || session.role !== "creator") {
-    return NextResponse.redirect(new URL("/login?error=creator_required", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=creator_required", request.url));
   }
 
   const origin = getAppOrigin(url.origin);
@@ -98,10 +98,10 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    return NextResponse.redirect(new URL("/creator/profile?success=tiktok_verified", request.url));
+    return NextResponse.redirect(getAppUrl("/creator/profile?success=tiktok_verified", request.url));
   } catch (error) {
     const message = error instanceof Error ? error.message : JSON.stringify(error);
     console.error("TikTok callback failed:", message, error);
-    return NextResponse.redirect(new URL(errorDest, request.url));
+    return NextResponse.redirect(getAppUrl(errorDest, request.url));
   }
 }

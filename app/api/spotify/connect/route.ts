@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
-import { getAppOrigin } from "@/lib/origin";
+import { getAppOrigin, getAppUrl } from "@/lib/origin";
 import { buildAuthorizeUrl, createPkcePair, createState } from "@/lib/spotify";
 
 export async function GET(request: NextRequest) {
   const session = await getAppSession();
 
   if (!session || session.role !== "creator") {
-    return NextResponse.redirect(new URL("/login?error=creator_required", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=creator_required", request.url));
   }
 
   const origin = getAppOrigin(new URL(request.url).origin);
@@ -22,7 +22,7 @@ export async function GET(request: NextRequest) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Spotify is not configured.";
     console.error("Spotify connect failed:", message);
-    return NextResponse.redirect(new URL("/creator/profile?error=spotify_not_configured", request.url));
+    return NextResponse.redirect(getAppUrl("/creator/profile?error=spotify_not_configured", request.url));
   }
 
   const cookieStore = await cookies();

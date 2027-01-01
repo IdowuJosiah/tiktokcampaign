@@ -10,6 +10,7 @@ const errors: Record<string, string> = {
   oauth_missing_code: "Google didn't return an auth code. Check your OAuth redirect URL settings.",
   oauth_exchange_failed: "Google login code exchange failed. Check GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and redirect URIs.",
   oauth_email_missing: "Google didn't return an email for this account.",
+  oauth_email_unverified: "Verify your email address with Google, then try again.",
   oauth_app_user_failed: "Google login succeeded but profile creation failed. Check the users table.",
   invalid_credentials: "Incorrect email or password.",
   demo_login_disabled: "Demo login is disabled.",

@@ -4,6 +4,7 @@ import { getAppSession } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { verifyPaystackTransaction } from "@/lib/paystack";
 import { extractErrorMessage } from "@/lib/errors";
+import { getAppUrl } from "@/lib/origin";
 
 function isUniqueConstraintError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -15,12 +16,12 @@ function isUniqueConstraintError(error: unknown): boolean {
 export async function GET(request: NextRequest) {
   const session = await getAppSession();
   if (!session || session.role !== "brand") {
-    return NextResponse.redirect(new URL("/login?error=brand_required", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=brand_required", request.url));
   }
 
   const reference = new URL(request.url).searchParams.get("reference");
   if (!reference) {
-    return NextResponse.redirect(new URL("/brand/wallet?error=deposit_verification_failed", request.url));
+    return NextResponse.redirect(getAppUrl("/brand/wallet?error=deposit_verification_failed", request.url));
   }
 
   try {
@@ -29,7 +30,7 @@ export async function GET(request: NextRequest) {
       args: [reference],
     });
     if (existingRes.rows.length > 0) {
-      return NextResponse.redirect(new URL("/brand/wallet?success=funds_added", request.url));
+      return NextResponse.redirect(getAppUrl("/brand/wallet?success=funds_added", request.url));
     }
 
     const brandRes = await db.execute({
@@ -42,7 +43,7 @@ export async function GET(request: NextRequest) {
 
     const result = await verifyPaystackTransaction(reference);
     if (!result.success) {
-      return NextResponse.redirect(new URL("/brand/wallet?error=deposit_not_successful", request.url));
+      return NextResponse.redirect(getAppUrl("/brand/wallet?error=deposit_not_successful", request.url));
     }
 
     // Verify this Paystack transaction actually belongs to the signed-in brand
@@ -52,7 +53,7 @@ export async function GET(request: NextRequest) {
       ? metaBrandId === brandId
       : reference.startsWith(`brand_${brandId.slice(0, 8)}_`);
     if (!belongsToBrand) {
-      return NextResponse.redirect(new URL("/brand/wallet?error=deposit_verification_failed", request.url));
+      return NextResponse.redirect(getAppUrl("/brand/wallet?error=deposit_verification_failed", request.url));
     }
 
     try {
@@ -67,10 +68,10 @@ export async function GET(request: NextRequest) {
       if (!isUniqueConstraintError(insertError)) throw insertError;
     }
 
-    return NextResponse.redirect(new URL("/brand/wallet?success=funds_added", request.url));
+    return NextResponse.redirect(getAppUrl("/brand/wallet?success=funds_added", request.url));
   } catch (error) {
     const message = extractErrorMessage(error, "Deposit verification failed.");
     console.error("Paystack callback failed:", message, error);
-    return NextResponse.redirect(new URL("/brand/wallet?error=deposit_verification_failed", request.url));
+    return NextResponse.redirect(getAppUrl("/brand/wallet?error=deposit_verification_failed", request.url));
   }
 }

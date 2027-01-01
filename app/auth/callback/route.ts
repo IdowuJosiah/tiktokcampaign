@@ -5,7 +5,7 @@ import type { UserRole } from "@/lib/domain";
 import { setAppSession } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { exchangeGoogleCodeForTokens, fetchGoogleUserInfo } from "@/lib/google";
-import { getAppOrigin } from "@/lib/origin";
+import { getAppOrigin, getAppUrl } from "@/lib/origin";
 
 function normalizeRole(role: unknown): UserRole {
   if (role === "admin") return "admin";
@@ -80,15 +80,15 @@ export async function GET(request: NextRequest) {
 
   if (providerError) {
     console.error("Google OAuth provider error:", providerError, providerDescription);
-    return NextResponse.redirect(new URL("/login?error=oauth_provider_failed", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=oauth_provider_failed", request.url));
   }
 
   if (!code) {
-    return NextResponse.redirect(new URL("/login?error=oauth_missing_code", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=oauth_missing_code", request.url));
   }
 
   if (!state || !expectedState || !codeVerifier || state !== expectedState) {
-    return NextResponse.redirect(new URL("/login?error=oauth_exchange_failed", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=oauth_exchange_failed", request.url));
   }
 
   const origin = getAppOrigin(url.origin);
@@ -103,10 +103,16 @@ export async function GET(request: NextRequest) {
     const profile = await fetchGoogleUserInfo(tokens.accessToken);
     const email = profile.email;
     if (!email) {
-      return NextResponse.redirect(new URL("/login?error=oauth_email_missing", request.url));
+      return NextResponse.redirect(getAppUrl("/login?error=oauth_email_missing", request.url));
+    }
+    // Accounts are matched by email, so an unverified address must not sign in.
+    if (!profile.emailVerified) {
+      return NextResponse.redirect(getAppUrl("/login?error=oauth_email_unverified", request.url));
     }
 
-    const initialRole = normalizeRole(requestedRole ?? url.searchParams.get("role"));
+    // The role cookie is client-controlled, so a new account may only ever be a
+    // brand or a creator. Admins sign in through /admin/login.
+    const initialRole: UserRole = requestedRole === "brand" ? "brand" : "creator";
     const appUser = await ensureUser(email, initialRole);
     await setAppSession({ id: appUser.id, email, role: appUser.role });
 
@@ -119,10 +125,10 @@ export async function GET(request: NextRequest) {
             ? "/dashboard/brand"
             : "/creator/profile";
 
-    return NextResponse.redirect(new URL(destination, request.url));
+    return NextResponse.redirect(getAppUrl(destination, request.url));
   } catch (error) {
     const message = error instanceof Error ? error.message : "OAuth callback failed.";
     console.error("VoiceRank OAuth callback failed:", message);
-    return NextResponse.redirect(new URL("/login?error=oauth_app_user_failed", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=oauth_app_user_failed", request.url));
   }
 }

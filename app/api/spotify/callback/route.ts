@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { getAppOrigin } from "@/lib/origin";
+import { getAppOrigin, getAppUrl } from "@/lib/origin";
 import { exchangeCodeForAccessToken, fetchSpotifyUserInfo } from "@/lib/spotify";
 
 export async function GET(request: NextRequest) {
@@ -21,16 +21,16 @@ export async function GET(request: NextRequest) {
 
   if (providerError) {
     console.error("Spotify OAuth provider error:", providerError);
-    return NextResponse.redirect(new URL(errorDest, request.url));
+    return NextResponse.redirect(getAppUrl(errorDest, request.url));
   }
 
   if (!code || !state || !expectedState || !codeVerifier || state !== expectedState) {
-    return NextResponse.redirect(new URL(errorDest, request.url));
+    return NextResponse.redirect(getAppUrl(errorDest, request.url));
   }
 
   const session = await getAppSession();
   if (!session || session.role !== "creator") {
-    return NextResponse.redirect(new URL("/login?error=creator_required", request.url));
+    return NextResponse.redirect(getAppUrl("/login?error=creator_required", request.url));
   }
 
   const origin = getAppOrigin(url.origin);
@@ -51,7 +51,7 @@ export async function GET(request: NextRequest) {
 
     if (!existingCreator) {
       return NextResponse.redirect(
-        new URL("/creator/profile?error=spotify_needs_tiktok_first", request.url),
+        getAppUrl("/creator/profile?error=spotify_needs_tiktok_first", request.url),
       );
     }
 
@@ -75,10 +75,10 @@ export async function GET(request: NextRequest) {
       ],
     });
 
-    return NextResponse.redirect(new URL("/creator/profile?success=spotify_connected", request.url));
+    return NextResponse.redirect(getAppUrl("/creator/profile?success=spotify_connected", request.url));
   } catch (error) {
     const message = error instanceof Error ? error.message : JSON.stringify(error);
     console.error("Spotify callback failed:", message, error);
-    return NextResponse.redirect(new URL(errorDest, request.url));
+    return NextResponse.redirect(getAppUrl(errorDest, request.url));
   }
 }
