@@ -16,15 +16,30 @@ import {
   createSupabaseCookieAuthClient,
 } from "@/lib/supabase/server";
 import { extractErrorMessage } from "@/lib/errors";
+import {
+  extractSpotifyTrackId,
+  fetchSpotifyTrackInfo,
+  followArtist,
+  isSpotifyTrackUrl,
+  refreshSpotifyAccessToken,
+} from "@/lib/spotify";
+import {
+  TransactionError,
+  approveMissionTransaction,
+  claimCreatorWithdrawal,
+  closeMissionTransaction,
+  reviewSubmissionTransaction,
+} from "@/lib/transactions";
 
 const DEMO_BRAND_EMAIL = "brand@voicerank.local";
 
-// Dedicated admin-console credentials. Default to admin/admin so the portal
-// works out of the box, but MUST be overridden with a strong password via env
-// (ADMIN_USERNAME / ADMIN_PASSWORD on Vercel) before this is publicly live —
-// the admin console controls payouts and can read NIN/bank data.
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || "admin";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "admin";
+// Dedicated admin-console credentials. In production, ADMIN_USERNAME and
+// ADMIN_PASSWORD must be explicitly configured — never fall back to defaults.
+// Local dev still defaults to admin/admin for convenience.
+const ADMIN_USERNAME =
+  process.env.ADMIN_USERNAME || (process.env.NODE_ENV === "production" ? "" : "admin");
+const ADMIN_PASSWORD =
+  process.env.ADMIN_PASSWORD || (process.env.NODE_ENV === "production" ? "" : "admin");
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL || "admin@voicerank.local";
 
 function safeEqual(a: string, b: string) {
@@ -330,9 +345,12 @@ export async function createMission(formData: FormData) {
   const brief = asString(formData, "brief");
   const requiredHashtag = asString(formData, "requiredHashtag");
   const requiredSound = asString(formData, "requiredSound");
+  const spotifyTrackUrl = asString(formData, "spotifyTrackUrl");
   const rewardPoolCents = parseCents(asString(formData, "rewardPool"));
   const minFollowerCountRaw = asString(formData, "minFollowerCount");
   const minFollowerCount = minFollowerCountRaw ? parseNumber(minFollowerCountRaw) : 0;
+  const minVideoSecondsRaw = asString(formData, "minVideoSeconds");
+  const minVideoSeconds = minVideoSecondsRaw ? parseNumber(minVideoSecondsRaw) : 0;
 
   // Parse up to 5 payout tiers — rows where either field is blank are skipped.
   const rawTiers = [0, 1, 2, 3, 4].flatMap((i) => {
@@ -362,11 +380,17 @@ export async function createMission(formData: FormData) {
   if (requiredSound && !isTikTokSoundUrl(requiredSound)) {
     redirect("/brand/missions/new?error=invalid_sound_url");
   }
+  if (spotifyTrackUrl && !isSpotifyTrackUrl(spotifyTrackUrl)) {
+    redirect("/brand/missions/new?error=invalid_spotify_url");
+  }
   if (rewardPoolCents === null || rewardPoolCents <= 0) {
     redirect("/brand/missions/new?error=invalid_reward_pool");
   }
   if (minFollowerCount === null || minFollowerCount < 0) {
     redirect("/brand/missions/new?error=invalid_min_follower_count");
+  }
+  if (minVideoSeconds === null || minVideoSeconds < 0) {
+    redirect("/brand/missions/new?error=invalid_min_video_seconds");
   }
   if (rawTiers.length === 0) {
     redirect("/brand/missions/new?error=no_payout_tiers");
@@ -405,6 +429,33 @@ export async function createMission(formData: FormData) {
     redirect("/brand/missions/new?error=insufficient_wallet_balance");
   }
 
+  // Resolve the optional Spotify track to its name + primary artist so creators
+  // see what they're following, and the follow action knows which artist id to
+  // target. Lookup failure is surfaced rather than silently dropping the track.
+  let spotifyFields: {
+    spotify_track_url: string;
+    spotify_track_id: string;
+    spotify_track_name: string;
+    spotify_artist_id: string;
+    spotify_artist_name: string;
+  } | null = null;
+  if (spotifyTrackUrl) {
+    const trackId = extractSpotifyTrackId(spotifyTrackUrl);
+    try {
+      const info = await fetchSpotifyTrackInfo(trackId!);
+      spotifyFields = {
+        spotify_track_url: spotifyTrackUrl,
+        spotify_track_id: info.trackId,
+        spotify_track_name: info.trackName,
+        spotify_artist_id: info.artistId,
+        spotify_artist_name: info.artistName,
+      };
+    } catch (error) {
+      console.error("Spotify track lookup failed:", error);
+      redirect("/brand/missions/new?error=spotify_lookup_failed");
+    }
+  }
+
   try {
     const supabase = createServerSupabaseClient();
     const deadline =
@@ -430,8 +481,10 @@ export async function createMission(formData: FormData) {
       required_hashtag: requiredHashtag,
       required_sound: requiredSound || null,
       minimum_follower_count: minFollowerCount || null,
+      minimum_video_seconds: minVideoSeconds || 0,
       disclosure_required: true,
       rules,
+      ...(spotifyFields ?? {}),
     });
 
     if (error) throw error;
@@ -493,6 +546,7 @@ export async function initiateBrandDeposit(formData: FormData) {
       amountCents,
       reference,
       callbackUrl: `${origin}/api/paystack/callback`,
+      metadata: { brand_id: brandId },
     });
   } catch (error) {
     const message = extractErrorMessage(
@@ -614,7 +668,7 @@ const DEMO_ACCOUNTS: Record<string, UserRole> = {
 // app/login/page.tsx) rather than read from form fields — a <button
 // formAction={...}> can't carry its own name/value pair, since React
 // overrides it with its own action-id encoding.
-export async function demoLogIn(email: string, _formData: FormData) {
+export async function demoLogIn(email: string) {
   const role = DEMO_ACCOUNTS[email];
 
   if (process.env.DEMO_LOGIN_ENABLED !== "true" || !role) {
@@ -672,6 +726,10 @@ export async function logIn(formData: FormData) {
 }
 
 export async function adminLogIn(formData: FormData) {
+  if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+    redirect("/admin/login?error=admin_not_configured");
+  }
+
   const username = asString(formData, "username");
   const password = asString(formData, "password");
 
@@ -788,6 +846,7 @@ export async function submitTikTokVideo(formData: FormData) {
   }
 
   let soundFlags: boolean[] | null = null;
+  let verifiedViewCounts: number[] = [];
   let validationError: string | null = null;
 
   try {
@@ -817,37 +876,62 @@ export async function submitTikTokVideo(formData: FormData) {
     const supabaseMission = createServerSupabaseClient();
     const { data: missionRow } = await supabaseMission
       .from("missions")
-      .select("minimum_views, required_sound")
+      .select("minimum_views, required_sound, minimum_video_seconds, spotify_artist_id")
       .eq("id", missionId)
       .maybeSingle();
 
+    if (missionRow?.spotify_artist_id) {
+      const { data: spotifyAction, error: spotifyActionError } = await supabaseMission
+        .from("spotify_campaign_actions")
+        .select("id")
+        .eq("mission_id", missionId)
+        .eq("creator_id", creatorId)
+        .maybeSingle();
+      if (spotifyActionError) throw spotifyActionError;
+      if (!spotifyAction) {
+        validationError = "spotify_follow_required";
+      }
+    }
+
     const minimumViews = missionRow?.minimum_views ?? 0;
+    const minimumVideoSeconds = missionRow?.minimum_video_seconds ?? 0;
     const requiredSoundKeyword = missionRow?.required_sound
       ? extractSoundKeyword(missionRow.required_sound)
       : null;
 
-    const videoStats = await Promise.all(
-      uniqueLinks.map((link) =>
-        findTikTokVideoByShareUrl(accessToken, link).catch(() => null),
-      ),
-    );
-
-    if (videoStats.some((stats) => !stats)) {
-      validationError = "tiktok_video_not_found";
-    } else if (
-      minimumViews > 0 &&
-      videoStats.some((stats) => (stats?.viewCount ?? 0) < minimumViews)
-    ) {
-      validationError = "insufficient_views";
-    } else if (requiredSoundKeyword) {
-      // Caption keyword matching is a heuristic, not real sound-usage data (TikTok's
-      // public API doesn't expose it) — flag mismatches for admin review instead of
-      // blocking the submission outright, since false negatives are common.
-      soundFlags = videoStats.map((stats) =>
-        Boolean(
-          stats?.description.toLowerCase().includes(requiredSoundKeyword),
+    if (!validationError) {
+      const videoStats = await Promise.all(
+        uniqueLinks.map((link) =>
+          findTikTokVideoByShareUrl(accessToken, link).catch(() => null),
         ),
       );
+
+      if (videoStats.some((stats) => !stats)) {
+        validationError = "tiktok_video_not_found";
+      } else if (
+        minimumViews > 0 &&
+        videoStats.some((stats) => (stats?.viewCount ?? 0) < minimumViews)
+      ) {
+        validationError = "insufficient_views";
+      } else if (
+        minimumVideoSeconds > 0 &&
+        // duration is official API data, so this is a reliable hard gate.
+        videoStats.some((stats) => (stats?.durationSeconds ?? 0) < minimumVideoSeconds)
+      ) {
+        validationError = "video_too_short";
+      } else {
+        verifiedViewCounts = videoStats.map((stats) => stats?.viewCount ?? 0);
+        if (requiredSoundKeyword) {
+          // Caption keyword matching is a heuristic, not real sound-usage data (TikTok's
+          // public API doesn't expose it) — flag mismatches for admin review instead of
+          // blocking the submission outright, since false negatives are common.
+          soundFlags = videoStats.map((stats) =>
+            Boolean(
+              stats?.description.toLowerCase().includes(requiredSoundKeyword),
+            ),
+          );
+        }
+      }
     }
   } catch (error) {
     console.error("TikTok video validation failed:", error);
@@ -862,21 +946,35 @@ export async function submitTikTokVideo(formData: FormData) {
 
   try {
     const supabase = createServerSupabaseClient();
-    const { error } = await supabase.from("submissions").insert(
-      uniqueLinks.map((link, index) => ({
-        mission_id: missionId,
-        creator_id: creatorId,
-        tiktok_url: link,
-        status: needsSoundReview ? "in_review" : "submitted",
-        hashtag_ok: checked(formData, "hashtagOk"),
-        sound_ok: soundFlags ? soundFlags[index] : checked(formData, "soundOk"),
-        disclosure_ok: checked(formData, "disclosureOk"),
-        deadline_ok: true,
-        public_video_ok: checked(formData, "publicVideoOk"),
-      })),
-    );
+    const { data: insertedSubmissions, error } = await supabase
+      .from("submissions")
+      .insert(
+        uniqueLinks.map((link, index) => ({
+          mission_id: missionId,
+          creator_id: creatorId,
+          tiktok_url: link,
+          status: needsSoundReview ? "in_review" : "submitted",
+          hashtag_ok: checked(formData, "hashtagOk"),
+          sound_ok: soundFlags ? soundFlags[index] : checked(formData, "soundOk"),
+          disclosure_ok: checked(formData, "disclosureOk"),
+          deadline_ok: true,
+          public_video_ok: checked(formData, "publicVideoOk"),
+        })),
+      )
+      .select("id");
 
     if (error) throw error;
+
+    // Persist verified TikTok view counts so tiered payout reviews can evaluate
+    // each submission's actual view tier.
+    if (insertedSubmissions?.length && verifiedViewCounts.length === insertedSubmissions.length) {
+      await supabase.from("submission_metrics").insert(
+        insertedSubmissions.map((row, index) => ({
+          submission_id: row.id,
+          views: verifiedViewCounts[index] ?? 0,
+        })),
+      );
+    }
 
     revalidatePath("/");
     revalidatePath("/dashboard/creator");
@@ -921,6 +1019,127 @@ export async function unlinkTikTok() {
         tiktok_access_token: null,
         tiktok_refresh_token: null,
         tiktok_token_expires_at: null,
+      })
+      .eq("id", creator.id);
+
+    if (error) throw error;
+    revalidatePath("/creator/profile");
+  } catch (error) {
+    writeErrorRedirect("/creator/profile", error);
+  }
+
+  redirect("/creator/profile");
+}
+
+// The Spotify campaign action: follow the mission's artist on the creator's
+// connected Spotify account, then record it so the campaign unlocks. Following
+// is a genuine fan action (API-supported, free-tier friendly) — this never
+// counts a stream, which Spotify prohibits as artificial/incentivized.
+export async function followSpotifyArtistForMission(formData: FormData) {
+  const session = await requireRole("creator");
+  const missionId = asString(formData, "missionId");
+  const backTo = `/campaigns/${missionId}`;
+
+  if (!uuidPattern.test(missionId)) {
+    redirect("/campaigns");
+  }
+
+  const supabase = createServerSupabaseClient();
+
+  const [{ data: creator, error: creatorError }, { data: mission, error: missionError }] =
+    await Promise.all([
+      supabase
+        .from("creators")
+        .select(
+          "id, spotify_access_token, spotify_refresh_token, spotify_token_expires_at",
+        )
+        .eq("user_id", session.id)
+        .maybeSingle(),
+      supabase
+        .from("missions")
+        .select("id, spotify_artist_id")
+        .eq("id", missionId)
+        .maybeSingle(),
+    ]);
+
+  if (creatorError || missionError) {
+    writeErrorRedirect(backTo, creatorError ?? missionError);
+  }
+  if (!mission?.spotify_artist_id) {
+    redirect(`${backTo}?error=spotify_no_action`);
+  }
+  if (!creator?.spotify_access_token || !creator.spotify_refresh_token) {
+    redirect(`${backTo}?error=spotify_required`);
+  }
+
+  try {
+    let accessToken = creator.spotify_access_token;
+    const expiresAt = creator.spotify_token_expires_at
+      ? new Date(creator.spotify_token_expires_at).getTime()
+      : 0;
+
+    if (expiresAt < Date.now() + 60_000) {
+      const refreshed = await refreshSpotifyAccessToken(creator.spotify_refresh_token);
+      accessToken = refreshed.accessToken;
+      await supabase
+        .from("creators")
+        .update({
+          spotify_access_token: refreshed.accessToken,
+          spotify_refresh_token: refreshed.refreshToken,
+          spotify_token_expires_at: new Date(
+            Date.now() + refreshed.expiresInSeconds * 1000,
+          ).toISOString(),
+        })
+        .eq("id", creator.id);
+    }
+
+    await followArtist(accessToken, mission.spotify_artist_id);
+
+    // Idempotent: unique (mission_id, creator_id) means re-following is a no-op.
+    const { error: actionError } = await supabase.from("spotify_campaign_actions").upsert(
+      {
+        mission_id: missionId,
+        creator_id: creator.id,
+        action_type: "follow_artist",
+        spotify_artist_id: mission.spotify_artist_id,
+        completed_at: new Date().toISOString(),
+      },
+      { onConflict: "mission_id,creator_id" },
+    );
+    if (actionError) throw actionError;
+
+    revalidatePath(backTo);
+  } catch (error) {
+    console.error("Spotify follow action failed:", error);
+    redirect(`${backTo}?error=spotify_follow_failed`);
+  }
+
+  redirect(`${backTo}?success=spotify_followed`);
+}
+
+export async function unlinkSpotify() {
+  const session = await requireRole("creator");
+
+  try {
+    const supabase = createServerSupabaseClient();
+    const { data: creator, error: findError } = await supabase
+      .from("creators")
+      .select("id")
+      .eq("user_id", session.id)
+      .maybeSingle();
+
+    if (findError) throw findError;
+    if (!creator) redirect("/creator/profile?error=write_failed");
+
+    const { error } = await supabase
+      .from("creators")
+      .update({
+        spotify_user_id: null,
+        spotify_display_name: null,
+        spotify_access_token: null,
+        spotify_refresh_token: null,
+        spotify_token_expires_at: null,
+        spotify_connected_at: null,
       })
       .eq("id", creator.id);
 
@@ -992,72 +1211,80 @@ export async function requestWithdrawal() {
     if (!creator) {
       errorCode = "withdrawal_no_bank";
     } else {
-      const [{ data: profile, error: profileError }, { data: txns, error: txnError }] = await Promise.all([
-        supabase
-          .from("creator_payout_profiles")
-          .select("bank_name, bank_code, account_number, account_name")
-          .eq("creator_id", creator.id)
-          .maybeSingle(),
-        supabase.from("wallet_transactions").select("amount_cents, status").eq("creator_id", creator.id),
-      ]);
+      const { data: profile, error: profileError } = await supabase
+        .from("creator_payout_profiles")
+        .select("bank_name, bank_code, account_number, account_name")
+        .eq("creator_id", creator.id)
+        .maybeSingle();
       if (profileError) throw profileError;
-      if (txnError) throw txnError;
-
-      const rows = txns ?? [];
-      const available = rows
-        .filter((r) => r.status === "available")
-        .reduce((sum, r) => sum + r.amount_cents, 0);
 
       if (!profile) {
         errorCode = "withdrawal_no_bank";
       } else if (!profile.bank_code) {
         // Profile saved before bank_code was added — creator must re-save.
         errorCode = "withdrawal_no_bank_code";
-      } else if (rows.some((r) => r.status === "pending")) {
-        errorCode = "withdrawal_pending";
-      } else if (available < MIN_WITHDRAWAL_CENTS) {
-        errorCode = "withdrawal_min_balance";
       } else {
-        // Move to pending while we attempt the transfer.
-        const { error: pendingError } = await supabase
-          .from("wallet_transactions")
-          .update({ status: "pending" })
-          .eq("creator_id", creator.id)
-          .eq("status", "available");
-        if (pendingError) throw pendingError;
-
+        // Atomically check no pending withdrawal exists, verify the minimum
+        // balance, and transition available -> pending inside a libSQL write
+        // transaction so concurrent clicks cannot initiate duplicate transfers.
+        const transferReference = `wd_${creator.id.slice(0, 8)}_${Date.now()}`;
+        let available: number | null = null;
         try {
-          const { createPaystackTransferRecipient, initiatePaystackTransfer } = await import("@/lib/paystack");
-          const recipientCode = await createPaystackTransferRecipient({
-            name: profile.account_name as string,
-            accountNumber: profile.account_number as string,
-            bankCode: profile.bank_code as string,
+          available = await claimCreatorWithdrawal({
+            creatorId: creator.id,
+            minCents: MIN_WITHDRAWAL_CENTS,
+            reference: transferReference,
           });
-          await initiatePaystackTransfer({
-            amountCents: available,
-            recipientCode,
-            reason: "VoiceRank creator reward",
-          });
-          // Transfer successfully queued — mark as paid.
-          await supabase
-            .from("wallet_transactions")
-            .update({ status: "paid" })
-            .eq("creator_id", creator.id)
-            .eq("status", "pending");
-        } catch (transferError) {
-          // Paystack failed — revert to available so the creator can retry
-          // or the admin can pay out manually.
-          console.error("Paystack transfer failed:", transferError);
-          await supabase
-            .from("wallet_transactions")
-            .update({ status: "available" })
-            .eq("creator_id", creator.id)
-            .eq("status", "pending");
-          errorCode = "transfer_failed";
+        } catch (claimError) {
+          if (
+            claimError instanceof TransactionError &&
+            (claimError.code === "withdrawal_pending" ||
+              claimError.code === "withdrawal_min_balance")
+          ) {
+            errorCode = claimError.code;
+          } else {
+            throw claimError;
+          }
         }
 
-        revalidatePath("/creator/wallet");
-        revalidatePath("/admin/wallet");
+        if (available !== null) {
+          try {
+            const { createPaystackTransferRecipient, initiatePaystackTransfer } = await import("@/lib/paystack");
+            const recipientCode = await createPaystackTransferRecipient({
+              name: profile.account_name as string,
+              accountNumber: profile.account_number as string,
+              bankCode: profile.bank_code as string,
+            });
+            await initiatePaystackTransfer({
+              amountCents: available,
+              recipientCode,
+              reason: "VoiceRank creator reward",
+              reference: transferReference,
+            });
+            // Transfer queued — mark as paid (Paystack webhooks on
+            // transfer.failed / transfer.reversed will revert by reference if
+            // the bank settlement later fails).
+            await supabase
+              .from("wallet_transactions")
+              .update({ status: "paid" })
+              .eq("creator_id", creator.id)
+              .eq("paystack_transfer_reference", transferReference)
+              .eq("status", "pending");
+          } catch (transferError) {
+            // Paystack failed — revert only this reference back to available.
+            console.error("Paystack transfer failed:", transferError);
+            await supabase
+              .from("wallet_transactions")
+              .update({ status: "available", paystack_transfer_reference: null })
+              .eq("creator_id", creator.id)
+              .eq("paystack_transfer_reference", transferReference)
+              .eq("status", "pending");
+            errorCode = "transfer_failed";
+          }
+
+          revalidatePath("/creator/wallet");
+          revalidatePath("/admin/wallet");
+        }
       }
     }
   } catch (error) {
@@ -1135,34 +1362,25 @@ export async function approveMission(formData: FormData) {
   const missionId = asString(formData, "missionId");
 
   // The balance check, wallet debit, and mission status flip all happen inside
-  // a single Postgres function (approve_mission) so they're atomic, and so
-  // concurrent approvals of this brand's missions can't both read a stale
-  // wallet balance and jointly overspend it — see
-  // database/add-transactional-approvals.sql.
+  // a single libSQL write transaction (approveMissionTransaction) so they're
+  // atomic and concurrent approvals of a brand's missions serialize instead of
+  // reading a stale balance.
   let errorCode: string | null = null;
   try {
-    const supabase = createServerSupabaseClient();
-    const { error } = await supabase.rpc("approve_mission", {
-      p_mission_id: missionId,
-    });
-
-    if (error) {
-      if (error.message in APPROVE_MISSION_ERROR_CODES) {
-        errorCode = APPROVE_MISSION_ERROR_CODES[error.message];
-      } else {
-        throw error;
-      }
-    } else {
-      revalidatePath("/");
-      revalidatePath("/campaigns");
-      revalidatePath("/creator/missions");
-      revalidatePath("/admin/campaigns");
-      revalidatePath("/internal/ops/submissions");
-      revalidatePath(`/admin/campaigns/${missionId}`);
-      revalidatePath(`/internal/ops/missions/${missionId}`);
-    }
+    await approveMissionTransaction(missionId);
+    revalidatePath("/");
+    revalidatePath("/campaigns");
+    revalidatePath("/creator/missions");
+    revalidatePath("/admin/campaigns");
+    revalidatePath("/internal/ops/submissions");
+    revalidatePath(`/admin/campaigns/${missionId}`);
+    revalidatePath(`/internal/ops/missions/${missionId}`);
   } catch (error) {
-    writeErrorRedirect(`/admin/campaigns/${missionId}`, error);
+    if (error instanceof TransactionError && error.code in APPROVE_MISSION_ERROR_CODES) {
+      errorCode = APPROVE_MISSION_ERROR_CODES[error.code];
+    } else {
+      writeErrorRedirect(`/admin/campaigns/${missionId}`, error);
+    }
   }
 
   if (errorCode) {
@@ -1218,29 +1436,21 @@ export async function closeMission(formData: FormData) {
 
   let errorCode: string | null = null;
   try {
-    const supabase = createServerSupabaseClient();
-    const { error } = await supabase.rpc("close_mission", {
-      p_mission_id: missionId,
-    });
-
-    if (error) {
-      if (error.message in CLOSE_MISSION_ERROR_CODES) {
-        errorCode = CLOSE_MISSION_ERROR_CODES[error.message];
-      } else {
-        throw error;
-      }
-    } else {
-      revalidatePath("/");
-      revalidatePath("/campaigns");
-      revalidatePath("/creator/missions");
-      revalidatePath("/admin/campaigns");
-      revalidatePath("/brand/missions");
-      revalidatePath("/brand/wallet");
-      revalidatePath(`/admin/campaigns/${missionId}`);
-      revalidatePath(`/internal/ops/missions/${missionId}`);
-    }
+    await closeMissionTransaction(missionId);
+    revalidatePath("/");
+    revalidatePath("/campaigns");
+    revalidatePath("/creator/missions");
+    revalidatePath("/admin/campaigns");
+    revalidatePath("/brand/missions");
+    revalidatePath("/brand/wallet");
+    revalidatePath(`/admin/campaigns/${missionId}`);
+    revalidatePath(`/internal/ops/missions/${missionId}`);
   } catch (error) {
-    writeErrorRedirect(`/admin/campaigns/${missionId}`, error);
+    if (error instanceof TransactionError && error.code in CLOSE_MISSION_ERROR_CODES) {
+      errorCode = CLOSE_MISSION_ERROR_CODES[error.code];
+    } else {
+      writeErrorRedirect(`/admin/campaigns/${missionId}`, error);
+    }
   }
 
   if (errorCode) {
@@ -1269,35 +1479,30 @@ export async function reviewSubmission(formData: FormData) {
 
   let errorCode: string | null = null;
   try {
-    const supabase = createServerSupabaseClient();
     // Re-resolve the reviewer from the session email rather than trusting the
     // session's user id directly: a session can outlive its users row (e.g. the
     // account was deleted/rewiped), which would make reviewer_user_id violate a
     // foreign key and surface as a generic "database write failed".
     const reviewer = await ensureUser(session.email, session.role);
-    const { error } = await supabase.rpc("review_submission", {
-      p_submission_id: submissionId,
-      p_decision: decision,
-      p_reason: reason,
-      p_reviewer_user_id: reviewer.id,
+    await reviewSubmissionTransaction({
+      submissionId,
+      decision,
+      reason,
+      reviewerUserId: reviewer.id,
     });
 
-    if (error) {
-      if (error.message in REVIEW_SUBMISSION_ERROR_CODES) {
-        errorCode = REVIEW_SUBMISSION_ERROR_CODES[error.message];
-      } else {
-        throw error;
-      }
-    } else {
-      revalidatePath("/admin/submissions");
-      revalidatePath(`/admin/submissions/${submissionId}`);
-      revalidatePath("/dashboard/creator");
-      revalidatePath("/creator/profile");
-      revalidatePath("/creator/wallet");
-      revalidatePath(`/submissions/${submissionId}`);
-    }
+    revalidatePath("/admin/submissions");
+    revalidatePath(`/admin/submissions/${submissionId}`);
+    revalidatePath("/dashboard/creator");
+    revalidatePath("/creator/profile");
+    revalidatePath("/creator/wallet");
+    revalidatePath(`/submissions/${submissionId}`);
   } catch (error) {
-    writeErrorRedirect(`/admin/submissions/${submissionId}`, error);
+    if (error instanceof TransactionError && error.code in REVIEW_SUBMISSION_ERROR_CODES) {
+      errorCode = REVIEW_SUBMISSION_ERROR_CODES[error.code];
+    } else {
+      writeErrorRedirect(`/admin/submissions/${submissionId}`, error);
+    }
   }
 
   if (errorCode) {
