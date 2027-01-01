@@ -1,6 +1,6 @@
 "use server";
 
-import { timingSafeEqual } from "crypto";
+import { randomUUID, timingSafeEqual } from "crypto";
 import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
@@ -10,6 +10,7 @@ import {
   requireRole,
   setAppSession,
 } from "@/lib/auth";
+import { db } from "@/lib/db";
 import type { UserRole } from "@/lib/domain";
 import {
   createServerSupabaseClient,
@@ -139,12 +140,24 @@ function writeErrorRedirect(path: string, error: unknown): never {
             : message.toLowerCase().includes("out of range") ||
                 message.toLowerCase().includes("integer")
               ? "campaign_amount_too_large"
-              : message.toLowerCase().includes("duplicate key") &&
+              : (message.toLowerCase().includes("duplicate key") ||
+                    message.toLowerCase().includes("unique constraint")) &&
                   message.toLowerCase().includes("submissions")
                 ? "duplicate_submission"
                 : "write_failed";
 
   redirect(`${path}?error=${code}`);
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === "23505" ||
+    code.startsWith("SQLITE_CONSTRAINT") ||
+    msg.toLowerCase().includes("unique constraint")
+  );
 }
 
 function authErrorRedirect(path: string, error: unknown): never {
@@ -166,97 +179,89 @@ function normalizeRole(role: unknown): UserRole {
 }
 
 async function ensureUser(email: string, role: UserRole) {
-  const supabase = createServerSupabaseClient();
-  const { data: existingUser, error: findError } = await supabase
-    .from("users")
-    .select("id, role")
-    .eq("email", email)
-    .maybeSingle();
-
-  if (findError) throw findError;
-  if (existingUser)
+  const existingRes = await db.execute({
+    sql: "SELECT id, role FROM users WHERE email = ? LIMIT 1",
+    args: [email],
+  });
+  const existingUser = existingRes.rows[0];
+  if (existingUser) {
     return {
-      id: existingUser.id as string,
+      id: String(existingUser.id),
       role: normalizeRole(existingUser.role),
     };
-
-  const { data: user, error } = await supabase
-    .from("users")
-    .insert({ email, role })
-    .select("id, role")
-    .single();
-
-  if (error) throw error;
-  return { id: user.id as string, role: normalizeRole(user.role) };
-}
-
-async function ensureBrandForUser(brandName: string, ownerUserId?: string) {
-  const supabase = createServerSupabaseClient();
-  const brandOwnerUserId =
-    ownerUserId ?? (await ensureUser(DEMO_BRAND_EMAIL, "brand")).id;
-
-  const { data: existingBrands, error: findError } = await supabase
-    .from("brands")
-    .select("id")
-    .eq("owner_user_id", brandOwnerUserId)
-    .order("created_at", { ascending: true })
-    .limit(1);
-
-  if (findError) throw findError;
-
-  const existingBrand = existingBrands?.[0];
-  if (existingBrand) {
-    if (brandName) {
-      const { error } = await supabase
-        .from("brands")
-        .update({ name: brandName })
-        .eq("id", existingBrand.id);
-      if (error) throw error;
-    }
-    return existingBrand.id as string;
   }
 
-  const { data: brand, error } = await supabase
-    .from("brands")
-    .insert({
-      owner_user_id: brandOwnerUserId,
-      name: brandName || "Demo Brand",
-      category: "Consumer",
-    })
-    .select("id")
-    .single();
-
-  if (error) {
-    // brands.owner_user_id is unique, so a concurrent request that raced us to
-    // create this brand triggers a unique-violation (23505) here instead of a
-    // duplicate row — fall back to fetching the row the other request created.
-    if (error.code === "23505") {
-      const { data: racedBrand, error: racedError } = await supabase
-        .from("brands")
-        .select("id")
-        .eq("owner_user_id", brandOwnerUserId)
-        .order("created_at", { ascending: true })
-        .limit(1)
-        .single();
-
-      if (racedError) throw racedError;
-      return racedBrand.id as string;
+  const id = randomUUID();
+  try {
+    await db.execute({
+      sql: "INSERT INTO users (id, email, role) VALUES (?, ?, ?)",
+      args: [id, email, role],
+    });
+    return { id, role };
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      const racedRes = await db.execute({
+        sql: "SELECT id, role FROM users WHERE email = ? LIMIT 1",
+        args: [email],
+      });
+      const raced = racedRes.rows[0];
+      if (raced) {
+        return { id: String(raced.id), role: normalizeRole(raced.role) };
+      }
     }
     throw error;
   }
-  return brand.id as string;
+}
+
+async function ensureBrandForUser(brandName: string, ownerUserId?: string) {
+  const brandOwnerUserId =
+    ownerUserId ?? (await ensureUser(DEMO_BRAND_EMAIL, "brand")).id;
+
+  const existingRes = await db.execute({
+    sql: "SELECT id FROM brands WHERE owner_user_id = ? ORDER BY created_at ASC LIMIT 1",
+    args: [brandOwnerUserId],
+  });
+  const existingBrand = existingRes.rows[0];
+  if (existingBrand) {
+    const existingId = String(existingBrand.id);
+    if (brandName) {
+      await db.execute({
+        sql: "UPDATE brands SET name = ? WHERE id = ?",
+        args: [brandName, existingId],
+      });
+    }
+    return existingId;
+  }
+
+  const id = randomUUID();
+  try {
+    await db.execute({
+      sql: "INSERT INTO brands (id, owner_user_id, name, category) VALUES (?, ?, ?, ?)",
+      args: [id, brandOwnerUserId, brandName || "Demo Brand", "Consumer"],
+    });
+    return id;
+  } catch (error) {
+    // brands.owner_user_id is unique, so a concurrent request that raced us to
+    // create this brand triggers a unique-violation here instead of a
+    // duplicate row — fall back to fetching the row the other request created.
+    if (isUniqueConstraintError(error)) {
+      const racedRes = await db.execute({
+        sql: "SELECT id FROM brands WHERE owner_user_id = ? ORDER BY created_at ASC LIMIT 1",
+        args: [brandOwnerUserId],
+      });
+      const racedBrand = racedRes.rows[0];
+      if (racedBrand) return String(racedBrand.id);
+    }
+    throw error;
+  }
 }
 
 async function getBrandWalletBalanceCents(brandId: string) {
-  const supabase = createServerSupabaseClient();
-  const { data, error } = await supabase
-    .from("brand_wallet_transactions")
-    .select("amount_cents")
-    .eq("brand_id", brandId)
-    .eq("status", "completed");
-
-  if (error) throw error;
-  return (data ?? []).reduce((sum, row) => sum + row.amount_cents, 0);
+  const res = await db.execute({
+    sql: "SELECT COALESCE(SUM(amount_cents), 0) AS balance_cents FROM brand_wallet_transactions WHERE brand_id = ? AND status = 'completed'",
+    args: [brandId],
+  });
+  return Number(res.rows[0]?.balance_cents ?? 0);
 }
 
 async function ensureCreatorForUser(
@@ -264,71 +269,63 @@ async function ensureCreatorForUser(
   handle: string,
   displayName?: string,
 ) {
-  const supabase = createServerSupabaseClient();
   const normalizedHandle = handle.startsWith("@") ? handle : `@${handle}`;
-  const { data: existingCreator, error: findError } = await supabase
-    .from("creators")
-    .select("id")
-    .eq("user_id", userId)
-    .maybeSingle();
-
-  if (findError) throw findError;
+  const existingRes = await db.execute({
+    sql: "SELECT id FROM creators WHERE user_id = ? LIMIT 1",
+    args: [userId],
+  });
+  const existingCreator = existingRes.rows[0];
 
   if (existingCreator) {
-    const { error } = await supabase
-      .from("creators")
-      .update({
-        display_name: displayName || normalizedHandle.replace("@", ""),
-        tiktok_handle: normalizedHandle,
-        tiktok_verified_at: null,
-      })
-      .eq("id", existingCreator.id);
-
-    if (error) throw error;
-    return existingCreator.id as string;
+    const existingId = String(existingCreator.id);
+    await db.execute({
+      sql: "UPDATE creators SET display_name = ?, tiktok_handle = ?, tiktok_verified_at = NULL WHERE id = ?",
+      args: [
+        displayName || normalizedHandle.replace("@", ""),
+        normalizedHandle,
+        existingId,
+      ],
+    });
+    return existingId;
   }
 
-  const { data: creator, error } = await supabase
-    .from("creators")
-    .insert({
-      user_id: userId,
-      display_name: displayName || normalizedHandle.replace("@", ""),
-      tiktok_handle: normalizedHandle,
-      country: "NG",
-    })
-    .select("id")
-    .single();
-
-  if (error) {
+  const id = randomUUID();
+  try {
+    await db.execute({
+      sql: "INSERT INTO creators (id, user_id, display_name, tiktok_handle, country) VALUES (?, ?, ?, ?, ?)",
+      args: [
+        id,
+        userId,
+        displayName || normalizedHandle.replace("@", ""),
+        normalizedHandle,
+        "NG",
+      ],
+    });
+    return id;
+  } catch (error) {
     // creators.user_id is unique, so a request that raced us to create this
-    // creator triggers a 23505. Fall back to the row the other request made.
-    // A 23505 from the tiktok_handle unique constraint instead won't match by
+    // creator triggers a unique violation. Fall back to the row the other
+    // request made. A unique violation on tiktok_handle won't match by
     // user_id, so that (and any other error) is re-thrown.
-    if (error.code === "23505") {
-      const { data: racedCreator } = await supabase
-        .from("creators")
-        .select("id")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      if (racedCreator) return racedCreator.id as string;
+    if (isUniqueConstraintError(error)) {
+      const racedRes = await db.execute({
+        sql: "SELECT id FROM creators WHERE user_id = ? ORDER BY created_at ASC LIMIT 1",
+        args: [userId],
+      });
+      const racedCreator = racedRes.rows[0];
+      if (racedCreator) return String(racedCreator.id);
     }
     throw error;
   }
-  return creator.id as string;
 }
 
 async function ensureTemporaryCreatorForUser(userId: string, email: string) {
-  const supabase = createServerSupabaseClient();
-  const { data: existingCreator, error: findError } = await supabase
-    .from("creators")
-    .select("id")
-    .eq("user_id", userId)
-    .maybeSingle();
-
-  if (findError) throw findError;
-  if (existingCreator) return existingCreator.id as string;
+  const existingRes = await db.execute({
+    sql: "SELECT id FROM creators WHERE user_id = ? LIMIT 1",
+    args: [userId],
+  });
+  const existingCreator = existingRes.rows[0];
+  if (existingCreator) return String(existingCreator.id);
 
   const fallbackName = email.split("@")[0] || "creator";
   return ensureCreatorForUser(
@@ -457,7 +454,6 @@ export async function createMission(formData: FormData) {
   }
 
   try {
-    const supabase = createServerSupabaseClient();
     const deadline =
       asString(formData, "deadline") ||
       new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -465,29 +461,40 @@ export async function createMission(formData: FormData) {
     // Funds are not deducted here — the reward pool is debited from the brand
     // wallet only when an admin approves the campaign (see approveMission), so
     // rejected or abandoned drafts never move money.
-    const { error } = await supabase.from("missions").insert({
-      brand_id: brandId,
-      title,
-      brief,
-      reward_pool_cents: rewardPoolCents,
-      // Store first (lowest) tier in the legacy single-value columns for
-      // backwards compatibility with existing queries and admin tooling.
-      payout_per_3_submissions_cents: tiers[0].payout,
-      minimum_views: tiers[0].views,
-      views_per_submission: tiers[0].views,
-      payout_tiers: tiers.map((t) => ({ min_views: t.views, payout_per_3_cents: t.payout })),
-      deadline,
-      status: "draft",
-      required_hashtag: requiredHashtag,
-      required_sound: requiredSound || null,
-      minimum_follower_count: minFollowerCount || null,
-      minimum_video_seconds: minVideoSeconds || 0,
-      disclosure_required: true,
-      rules,
-      ...(spotifyFields ?? {}),
+    await db.execute({
+      sql: `INSERT INTO missions (
+              id, brand_id, title, brief, reward_pool_cents,
+              payout_per_3_submissions_cents, minimum_views, views_per_submission,
+              payout_tiers, deadline, status, required_hashtag, required_sound,
+              minimum_follower_count, minimum_video_seconds, disclosure_required,
+              rules, spotify_track_url, spotify_track_id, spotify_track_name,
+              spotify_artist_id, spotify_artist_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        randomUUID(),
+        brandId,
+        title,
+        brief,
+        rewardPoolCents,
+        // Store first (lowest) tier in the legacy single-value columns for
+        // backwards compatibility with existing queries and admin tooling.
+        tiers[0].payout,
+        tiers[0].views,
+        tiers[0].views,
+        JSON.stringify(tiers.map((t) => ({ min_views: t.views, payout_per_3_cents: t.payout }))),
+        deadline,
+        requiredHashtag,
+        requiredSound || null,
+        minFollowerCount || null,
+        minVideoSeconds || 0,
+        JSON.stringify(rules),
+        spotifyFields?.spotify_track_url ?? null,
+        spotifyFields?.spotify_track_id ?? null,
+        spotifyFields?.spotify_track_name ?? null,
+        spotifyFields?.spotify_artist_id ?? null,
+        spotifyFields?.spotify_artist_name ?? null,
+      ],
     });
-
-    if (error) throw error;
 
     revalidatePath("/");
     revalidatePath("/brand/missions");
@@ -582,7 +589,10 @@ export async function signUp(formData: FormData) {
     if (error) throw error;
     const appUser = await ensureUser(email, role);
     if (appUser.role !== role) {
-      await supabase.from("users").update({ role }).eq("id", appUser.id);
+      await db.execute({
+        sql: "UPDATE users SET role = ? WHERE id = ?",
+        args: [role, appUser.id],
+      });
     }
     if (role === "creator" && tiktokHandle) {
       await ensureCreatorForUser(appUser.id, tiktokHandle, name);
@@ -640,13 +650,10 @@ export async function chooseAccountRole(formData: FormData) {
   }
 
   try {
-    const supabase = createServerSupabaseClient();
-    const { error } = await supabase
-      .from("users")
-      .update({ role })
-      .eq("id", session.id);
-
-    if (error) throw error;
+    await db.execute({
+      sql: "UPDATE users SET role = ? WHERE id = ?",
+      args: [role, session.id],
+    });
     await setAppSession({ ...session, role });
   } catch (error) {
     writeErrorRedirect("/onboarding/role", error);
@@ -679,8 +686,10 @@ export async function demoLogIn(email: string) {
   try {
     const appUser = await ensureUser(email, role);
     if (appUser.role !== role) {
-      const supabase = createServerSupabaseClient();
-      await supabase.from("users").update({ role }).eq("id", appUser.id);
+      await db.execute({
+        sql: "UPDATE users SET role = ? WHERE id = ?",
+        args: [role, appUser.id],
+      });
     }
     await setAppSession({ id: appUser.id, email, role });
     destination = role === "admin" ? "/admin" : role === "brand" ? "/dashboard/brand" : "/dashboard/creator";
@@ -708,7 +717,10 @@ export async function logIn(formData: FormData) {
     const role = normalizeRole(data.user?.user_metadata?.role);
     const appUser = await ensureUser(email, role);
     if (appUser.role !== role) {
-      await supabase.from("users").update({ role }).eq("id", appUser.id);
+      await db.execute({
+        sql: "UPDATE users SET role = ? WHERE id = ?",
+        args: [role, appUser.id],
+      });
     }
     const effectiveRole = appUser.role !== role ? role : appUser.role;
     await setAppSession({ id: appUser.id, email, role: effectiveRole });
@@ -747,8 +759,10 @@ export async function adminLogIn(formData: FormData) {
     // SQL role-tagging needed.
     const admin = await ensureUser(ADMIN_EMAIL, "admin");
     if (admin.role !== "admin") {
-      const supabase = createServerSupabaseClient();
-      await supabase.from("users").update({ role: "admin" }).eq("id", admin.id);
+      await db.execute({
+        sql: "UPDATE users SET role = 'admin' WHERE id = ?",
+        args: [admin.id],
+      });
     }
     await setAppSession({ id: admin.id, email: ADMIN_EMAIL, role: "admin" });
   } catch (error) {
@@ -771,18 +785,25 @@ export async function submitTikTokVideo(formData: FormData) {
     tiktok_token_expires_at: string | null;
   };
   try {
-    const supabaseCheck = createServerSupabaseClient();
-    const { data, error: verifyError } = await supabaseCheck
-      .from("creators")
-      .select(
-        "id, tiktok_verified_at, tiktok_username, tiktok_handle, tiktok_access_token, tiktok_refresh_token, tiktok_token_expires_at",
-      )
-      .eq("user_id", session.id)
-      .maybeSingle();
-
-    if (verifyError) throw verifyError;
-    if (!data) redirect("/submit?error=tiktok_required");
-    verifiedCreator = data;
+    const creatorRes = await db.execute({
+      sql: `SELECT id, tiktok_verified_at, tiktok_username, tiktok_handle,
+                   tiktok_access_token, tiktok_refresh_token, tiktok_token_expires_at
+            FROM creators
+            WHERE user_id = ?
+            LIMIT 1`,
+      args: [session.id],
+    });
+    const row = creatorRes.rows[0];
+    if (!row) redirect("/submit?error=tiktok_required");
+    verifiedCreator = {
+      id: String(row.id),
+      tiktok_verified_at: row.tiktok_verified_at ? String(row.tiktok_verified_at) : null,
+      tiktok_username: row.tiktok_username ? String(row.tiktok_username) : null,
+      tiktok_handle: row.tiktok_handle ? String(row.tiktok_handle) : null,
+      tiktok_access_token: row.tiktok_access_token ? String(row.tiktok_access_token) : null,
+      tiktok_refresh_token: row.tiktok_refresh_token ? String(row.tiktok_refresh_token) : null,
+      tiktok_token_expires_at: row.tiktok_token_expires_at ? String(row.tiktok_token_expires_at) : null,
+    };
   } catch (error) {
     writeErrorRedirect("/submit", error);
   }
@@ -860,43 +881,40 @@ export async function submitTikTokVideo(formData: FormData) {
         verifiedCreator.tiktok_refresh_token,
       );
       accessToken = refreshed.accessToken;
-      const supabaseRefresh = createServerSupabaseClient();
-      await supabaseRefresh
-        .from("creators")
-        .update({
-          tiktok_access_token: refreshed.accessToken,
-          tiktok_refresh_token: refreshed.refreshToken,
-          tiktok_token_expires_at: new Date(
-            Date.now() + refreshed.expiresInSeconds * 1000,
-          ).toISOString(),
-        })
-        .eq("id", creatorId);
+      await db.execute({
+        sql: `UPDATE creators
+              SET tiktok_access_token = ?, tiktok_refresh_token = ?, tiktok_token_expires_at = ?
+              WHERE id = ?`,
+        args: [
+          refreshed.accessToken,
+          refreshed.refreshToken,
+          new Date(Date.now() + refreshed.expiresInSeconds * 1000).toISOString(),
+          creatorId,
+        ],
+      });
     }
 
-    const supabaseMission = createServerSupabaseClient();
-    const { data: missionRow } = await supabaseMission
-      .from("missions")
-      .select("minimum_views, required_sound, minimum_video_seconds, spotify_artist_id")
-      .eq("id", missionId)
-      .maybeSingle();
+    const missionRes = await db.execute({
+      sql: "SELECT minimum_views, required_sound, minimum_video_seconds, spotify_artist_id FROM missions WHERE id = ? LIMIT 1",
+      args: [missionId],
+    });
+    const missionRow = missionRes.rows[0];
 
     if (missionRow?.spotify_artist_id) {
-      const { data: spotifyAction, error: spotifyActionError } = await supabaseMission
-        .from("spotify_campaign_actions")
-        .select("id")
-        .eq("mission_id", missionId)
-        .eq("creator_id", creatorId)
-        .maybeSingle();
-      if (spotifyActionError) throw spotifyActionError;
-      if (!spotifyAction) {
+      const spotifyActionRes = await db.execute({
+        sql: "SELECT id FROM spotify_campaign_actions WHERE mission_id = ? AND creator_id = ? LIMIT 1",
+        args: [missionId, creatorId],
+      });
+      if (spotifyActionRes.rows.length === 0) {
         validationError = "spotify_follow_required";
       }
     }
 
-    const minimumViews = missionRow?.minimum_views ?? 0;
-    const minimumVideoSeconds = missionRow?.minimum_video_seconds ?? 0;
-    const requiredSoundKeyword = missionRow?.required_sound
-      ? extractSoundKeyword(missionRow.required_sound)
+    const minimumViews = Number(missionRow?.minimum_views ?? 0);
+    const minimumVideoSeconds = Number(missionRow?.minimum_video_seconds ?? 0);
+    const requiredSoundRaw = missionRow?.required_sound ? String(missionRow.required_sound) : null;
+    const requiredSoundKeyword = requiredSoundRaw
+      ? extractSoundKeyword(requiredSoundRaw)
       : null;
 
     if (!validationError) {
@@ -945,35 +963,54 @@ export async function submitTikTokVideo(formData: FormData) {
   const needsSoundReview = soundFlags?.some((matched) => !matched) ?? false;
 
   try {
-    const supabase = createServerSupabaseClient();
-    const { data: insertedSubmissions, error } = await supabase
-      .from("submissions")
-      .insert(
-        uniqueLinks.map((link, index) => ({
-          mission_id: missionId,
-          creator_id: creatorId,
-          tiktok_url: link,
-          status: needsSoundReview ? "in_review" : "submitted",
-          hashtag_ok: checked(formData, "hashtagOk"),
-          sound_ok: soundFlags ? soundFlags[index] : checked(formData, "soundOk"),
-          disclosure_ok: checked(formData, "disclosureOk"),
-          deadline_ok: true,
-          public_video_ok: checked(formData, "publicVideoOk"),
-        })),
-      )
-      .select("id");
+    const hashtagOk = checked(formData, "hashtagOk") ? 1 : 0;
+    const disclosureOk = checked(formData, "disclosureOk") ? 1 : 0;
+    const publicVideoOk = checked(formData, "publicVideoOk") ? 1 : 0;
+    const formSoundOk = checked(formData, "soundOk");
+    const status = needsSoundReview ? "in_review" : "submitted";
 
-    if (error) throw error;
+    // Insert the batch of submissions and their verified TikTok view metrics
+    // atomically so a duplicate link or failure rolls back the entire batch.
+    const tx = await db.transaction("write");
+    try {
+      for (let index = 0; index < uniqueLinks.length; index++) {
+        const submissionId = randomUUID();
+        const soundOk = (soundFlags ? soundFlags[index] : formSoundOk) ? 1 : 0;
+        await tx.execute({
+          sql: `INSERT INTO submissions (
+                  id, mission_id, creator_id, tiktok_url, status,
+                  hashtag_ok, sound_ok, disclosure_ok, deadline_ok, public_video_ok
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          args: [
+            submissionId,
+            missionId,
+            creatorId,
+            uniqueLinks[index],
+            status,
+            hashtagOk,
+            soundOk,
+            disclosureOk,
+            publicVideoOk,
+          ],
+        });
 
-    // Persist verified TikTok view counts so tiered payout reviews can evaluate
-    // each submission's actual view tier.
-    if (insertedSubmissions?.length && verifiedViewCounts.length === insertedSubmissions.length) {
-      await supabase.from("submission_metrics").insert(
-        insertedSubmissions.map((row, index) => ({
-          submission_id: row.id,
-          views: verifiedViewCounts[index] ?? 0,
-        })),
-      );
+        if (verifiedViewCounts.length === uniqueLinks.length) {
+          await tx.execute({
+            sql: "INSERT INTO submission_metrics (id, submission_id, views) VALUES (?, ?, ?)",
+            args: [randomUUID(), submissionId, verifiedViewCounts[index] ?? 0],
+          });
+        }
+      }
+      await tx.commit();
+    } catch (txError) {
+      try {
+        await tx.rollback();
+      } catch {
+        // Preserve original error
+      }
+      throw txError;
+    } finally {
+      tx.close();
     }
 
     revalidatePath("/");
@@ -999,30 +1036,25 @@ export async function unlinkTikTok() {
   const session = await requireRole("creator");
 
   try {
-    const supabase = createServerSupabaseClient();
-    const { data: creator, error: findError } = await supabase
-      .from("creators")
-      .select("id")
-      .eq("user_id", session.id)
-      .maybeSingle();
-
-    if (findError) throw findError;
+    const creatorRes = await db.execute({
+      sql: "SELECT id FROM creators WHERE user_id = ? LIMIT 1",
+      args: [session.id],
+    });
+    const creator = creatorRes.rows[0];
     if (!creator) redirect("/creator/profile?error=write_failed");
 
-    const { error } = await supabase
-      .from("creators")
-      .update({
-        tiktok_verified_at: null,
-        tiktok_open_id: null,
-        tiktok_username: null,
-        tiktok_avatar_url: null,
-        tiktok_access_token: null,
-        tiktok_refresh_token: null,
-        tiktok_token_expires_at: null,
-      })
-      .eq("id", creator.id);
-
-    if (error) throw error;
+    await db.execute({
+      sql: `UPDATE creators
+            SET tiktok_verified_at = NULL,
+                tiktok_open_id = NULL,
+                tiktok_username = NULL,
+                tiktok_avatar_url = NULL,
+                tiktok_access_token = NULL,
+                tiktok_refresh_token = NULL,
+                tiktok_token_expires_at = NULL
+            WHERE id = ?`,
+      args: [String(creator.id)],
+    });
     revalidatePath("/creator/profile");
   } catch (error) {
     writeErrorRedirect("/creator/profile", error);
@@ -1044,28 +1076,42 @@ export async function followSpotifyArtistForMission(formData: FormData) {
     redirect("/campaigns");
   }
 
-  const supabase = createServerSupabaseClient();
+  let creator: {
+    id: string;
+    spotify_access_token: string | null;
+    spotify_refresh_token: string | null;
+    spotify_token_expires_at: string | null;
+  } | null = null;
+  let missionArtistId: string | null = null;
 
-  const [{ data: creator, error: creatorError }, { data: mission, error: missionError }] =
-    await Promise.all([
-      supabase
-        .from("creators")
-        .select(
-          "id, spotify_access_token, spotify_refresh_token, spotify_token_expires_at",
-        )
-        .eq("user_id", session.id)
-        .maybeSingle(),
-      supabase
-        .from("missions")
-        .select("id, spotify_artist_id")
-        .eq("id", missionId)
-        .maybeSingle(),
+  try {
+    const [creatorRes, missionRes] = await Promise.all([
+      db.execute({
+        sql: "SELECT id, spotify_access_token, spotify_refresh_token, spotify_token_expires_at FROM creators WHERE user_id = ? LIMIT 1",
+        args: [session.id],
+      }),
+      db.execute({
+        sql: "SELECT id, spotify_artist_id FROM missions WHERE id = ? LIMIT 1",
+        args: [missionId],
+      }),
     ]);
 
-  if (creatorError || missionError) {
-    writeErrorRedirect(backTo, creatorError ?? missionError);
+    const cRow = creatorRes.rows[0];
+    if (cRow) {
+      creator = {
+        id: String(cRow.id),
+        spotify_access_token: cRow.spotify_access_token ? String(cRow.spotify_access_token) : null,
+        spotify_refresh_token: cRow.spotify_refresh_token ? String(cRow.spotify_refresh_token) : null,
+        spotify_token_expires_at: cRow.spotify_token_expires_at ? String(cRow.spotify_token_expires_at) : null,
+      };
+    }
+    const mRow = missionRes.rows[0];
+    missionArtistId = mRow?.spotify_artist_id ? String(mRow.spotify_artist_id) : null;
+  } catch (error) {
+    writeErrorRedirect(backTo, error);
   }
-  if (!mission?.spotify_artist_id) {
+
+  if (!missionArtistId) {
     redirect(`${backTo}?error=spotify_no_action`);
   }
   if (!creator?.spotify_access_token || !creator.spotify_refresh_token) {
@@ -1081,32 +1127,32 @@ export async function followSpotifyArtistForMission(formData: FormData) {
     if (expiresAt < Date.now() + 60_000) {
       const refreshed = await refreshSpotifyAccessToken(creator.spotify_refresh_token);
       accessToken = refreshed.accessToken;
-      await supabase
-        .from("creators")
-        .update({
-          spotify_access_token: refreshed.accessToken,
-          spotify_refresh_token: refreshed.refreshToken,
-          spotify_token_expires_at: new Date(
-            Date.now() + refreshed.expiresInSeconds * 1000,
-          ).toISOString(),
-        })
-        .eq("id", creator.id);
+      await db.execute({
+        sql: `UPDATE creators
+              SET spotify_access_token = ?, spotify_refresh_token = ?, spotify_token_expires_at = ?
+              WHERE id = ?`,
+        args: [
+          refreshed.accessToken,
+          refreshed.refreshToken,
+          new Date(Date.now() + refreshed.expiresInSeconds * 1000).toISOString(),
+          creator.id,
+        ],
+      });
     }
 
-    await followArtist(accessToken, mission.spotify_artist_id);
+    await followArtist(accessToken, missionArtistId);
 
     // Idempotent: unique (mission_id, creator_id) means re-following is a no-op.
-    const { error: actionError } = await supabase.from("spotify_campaign_actions").upsert(
-      {
-        mission_id: missionId,
-        creator_id: creator.id,
-        action_type: "follow_artist",
-        spotify_artist_id: mission.spotify_artist_id,
-        completed_at: new Date().toISOString(),
-      },
-      { onConflict: "mission_id,creator_id" },
-    );
-    if (actionError) throw actionError;
+    await db.execute({
+      sql: `INSERT INTO spotify_campaign_actions (
+              id, mission_id, creator_id, action_type, spotify_artist_id, completed_at
+            ) VALUES (?, ?, ?, 'follow_artist', ?, ?)
+            ON CONFLICT(mission_id, creator_id) DO UPDATE SET
+              action_type = excluded.action_type,
+              spotify_artist_id = excluded.spotify_artist_id,
+              completed_at = excluded.completed_at`,
+      args: [randomUUID(), missionId, creator.id, missionArtistId, new Date().toISOString()],
+    });
 
     revalidatePath(backTo);
   } catch (error) {
@@ -1121,29 +1167,24 @@ export async function unlinkSpotify() {
   const session = await requireRole("creator");
 
   try {
-    const supabase = createServerSupabaseClient();
-    const { data: creator, error: findError } = await supabase
-      .from("creators")
-      .select("id")
-      .eq("user_id", session.id)
-      .maybeSingle();
-
-    if (findError) throw findError;
+    const creatorRes = await db.execute({
+      sql: "SELECT id FROM creators WHERE user_id = ? LIMIT 1",
+      args: [session.id],
+    });
+    const creator = creatorRes.rows[0];
     if (!creator) redirect("/creator/profile?error=write_failed");
 
-    const { error } = await supabase
-      .from("creators")
-      .update({
-        spotify_user_id: null,
-        spotify_display_name: null,
-        spotify_access_token: null,
-        spotify_refresh_token: null,
-        spotify_token_expires_at: null,
-        spotify_connected_at: null,
-      })
-      .eq("id", creator.id);
-
-    if (error) throw error;
+    await db.execute({
+      sql: `UPDATE creators
+            SET spotify_user_id = NULL,
+                spotify_display_name = NULL,
+                spotify_access_token = NULL,
+                spotify_refresh_token = NULL,
+                spotify_token_expires_at = NULL,
+                spotify_connected_at = NULL
+            WHERE id = ?`,
+      args: [String(creator.id)],
+    });
     revalidatePath("/creator/profile");
   } catch (error) {
     writeErrorRedirect("/creator/profile", error);
@@ -1161,24 +1202,30 @@ export async function savePayoutProfile(formData: FormData) {
   }
 
   try {
-    const supabase = createServerSupabaseClient();
     const creatorId = await ensureTemporaryCreatorForUser(
       session.id,
       session.email,
     );
 
-    const { error } = await supabase.from("creator_payout_profiles").upsert(
-      {
-        creator_id: creatorId,
-        bank_name: asString(formData, "bankName"),
-        bank_code: asString(formData, "bankCode") || null,
-        account_number: asString(formData, "accountNumber"),
-        account_name: accountName,
-      },
-      { onConflict: "creator_id" },
-    );
+    await db.execute({
+      sql: `INSERT INTO creator_payout_profiles (
+              id, creator_id, bank_name, bank_code, account_number, account_name
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(creator_id) DO UPDATE SET
+              bank_name = excluded.bank_name,
+              bank_code = excluded.bank_code,
+              account_number = excluded.account_number,
+              account_name = excluded.account_name`,
+      args: [
+        randomUUID(),
+        creatorId,
+        asString(formData, "bankName"),
+        asString(formData, "bankCode") || null,
+        asString(formData, "accountNumber"),
+        accountName,
+      ],
+    });
 
-    if (error) throw error;
     revalidatePath("/creator/profile");
     revalidatePath("/creator/wallet");
   } catch (error) {
@@ -1198,25 +1245,21 @@ export async function requestWithdrawal() {
 
   let errorCode: string | null = null;
   try {
-    const supabase = createServerSupabaseClient();
-    const { data: creator, error: creatorError } = await supabase
-      .from("creators")
-      .select("id")
-      .eq("user_id", session.id)
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-    if (creatorError) throw creatorError;
+    const creatorRes = await db.execute({
+      sql: "SELECT id FROM creators WHERE user_id = ? ORDER BY created_at ASC LIMIT 1",
+      args: [session.id],
+    });
+    const creatorRow = creatorRes.rows[0];
+    const creatorId = creatorRow ? String(creatorRow.id) : null;
 
-    if (!creator) {
+    if (!creatorId) {
       errorCode = "withdrawal_no_bank";
     } else {
-      const { data: profile, error: profileError } = await supabase
-        .from("creator_payout_profiles")
-        .select("bank_name, bank_code, account_number, account_name")
-        .eq("creator_id", creator.id)
-        .maybeSingle();
-      if (profileError) throw profileError;
+      const profileRes = await db.execute({
+        sql: "SELECT bank_name, bank_code, account_number, account_name FROM creator_payout_profiles WHERE creator_id = ? LIMIT 1",
+        args: [creatorId],
+      });
+      const profile = profileRes.rows[0];
 
       if (!profile) {
         errorCode = "withdrawal_no_bank";
@@ -1227,11 +1270,11 @@ export async function requestWithdrawal() {
         // Atomically check no pending withdrawal exists, verify the minimum
         // balance, and transition available -> pending inside a libSQL write
         // transaction so concurrent clicks cannot initiate duplicate transfers.
-        const transferReference = `wd_${creator.id.slice(0, 8)}_${Date.now()}`;
+        const transferReference = `wd_${creatorId.slice(0, 8)}_${Date.now()}`;
         let available: number | null = null;
         try {
           available = await claimCreatorWithdrawal({
-            creatorId: creator.id,
+            creatorId,
             minCents: MIN_WITHDRAWAL_CENTS,
             reference: transferReference,
           });
@@ -1251,9 +1294,9 @@ export async function requestWithdrawal() {
           try {
             const { createPaystackTransferRecipient, initiatePaystackTransfer } = await import("@/lib/paystack");
             const recipientCode = await createPaystackTransferRecipient({
-              name: profile.account_name as string,
-              accountNumber: profile.account_number as string,
-              bankCode: profile.bank_code as string,
+              name: String(profile.account_name),
+              accountNumber: String(profile.account_number),
+              bankCode: String(profile.bank_code),
             });
             await initiatePaystackTransfer({
               amountCents: available,
@@ -1264,21 +1307,17 @@ export async function requestWithdrawal() {
             // Transfer queued — mark as paid (Paystack webhooks on
             // transfer.failed / transfer.reversed will revert by reference if
             // the bank settlement later fails).
-            await supabase
-              .from("wallet_transactions")
-              .update({ status: "paid" })
-              .eq("creator_id", creator.id)
-              .eq("paystack_transfer_reference", transferReference)
-              .eq("status", "pending");
+            await db.execute({
+              sql: "UPDATE wallet_transactions SET status = 'paid' WHERE creator_id = ? AND paystack_transfer_reference = ? AND status = 'pending'",
+              args: [creatorId, transferReference],
+            });
           } catch (transferError) {
             // Paystack failed — revert only this reference back to available.
             console.error("Paystack transfer failed:", transferError);
-            await supabase
-              .from("wallet_transactions")
-              .update({ status: "available", paystack_transfer_reference: null })
-              .eq("creator_id", creator.id)
-              .eq("paystack_transfer_reference", transferReference)
-              .eq("status", "pending");
+            await db.execute({
+              sql: "UPDATE wallet_transactions SET status = 'available', paystack_transfer_reference = NULL WHERE creator_id = ? AND paystack_transfer_reference = ? AND status = 'pending'",
+              args: [creatorId, transferReference],
+            });
             errorCode = "transfer_failed";
           }
 
@@ -1302,13 +1341,10 @@ export async function markWithdrawalPaid(formData: FormData) {
   const creatorId = asString(formData, "creatorId");
 
   try {
-    const supabase = createServerSupabaseClient();
-    const { error } = await supabase
-      .from("wallet_transactions")
-      .update({ status: "paid" })
-      .eq("creator_id", creatorId)
-      .eq("status", "pending");
-    if (error) throw error;
+    await db.execute({
+      sql: "UPDATE wallet_transactions SET status = 'paid' WHERE creator_id = ? AND status = 'pending'",
+      args: [creatorId],
+    });
 
     revalidatePath("/admin/wallet");
     revalidatePath("/creator/wallet");
@@ -1323,25 +1359,22 @@ export async function saveIdentityVerification(formData: FormData) {
   const session = await requireRole("creator");
 
   try {
-    const supabase = createServerSupabaseClient();
     const creatorId = await ensureTemporaryCreatorForUser(
       session.id,
       session.email,
     );
 
-    const { error } = await supabase
-      .from("creator_identity_verifications")
-      .upsert(
-        {
-          creator_id: creatorId,
-          legal_name: asString(formData, "legalName"),
-          nin: asString(formData, "nin"),
-          status: "pending",
-        },
-        { onConflict: "creator_id" },
-      );
+    await db.execute({
+      sql: `INSERT INTO creator_identity_verifications (
+              id, creator_id, legal_name, nin, status
+            ) VALUES (?, ?, ?, ?, 'pending')
+            ON CONFLICT(creator_id) DO UPDATE SET
+              legal_name = excluded.legal_name,
+              nin = excluded.nin,
+              status = 'pending'`,
+      args: [randomUUID(), creatorId, asString(formData, "legalName"), asString(formData, "nin")],
+    });
 
-    if (error) throw error;
     revalidatePath("/creator/profile");
     revalidatePath("/creator/wallet");
   } catch (error) {
@@ -1400,17 +1433,10 @@ export async function rejectMission(formData: FormData) {
   }
 
   try {
-    const supabase = createServerSupabaseClient();
-    const { error } = await supabase
-      .from("missions")
-      .update({
-        status: "rejected",
-        rejection_reason: reason,
-        rejected_at: new Date().toISOString(),
-      })
-      .eq("id", missionId);
-
-    if (error) throw error;
+    await db.execute({
+      sql: "UPDATE missions SET status = 'rejected', rejection_reason = ?, rejected_at = ? WHERE id = ?",
+      args: [reason, new Date().toISOString(), missionId],
+    });
     revalidatePath("/");
     revalidatePath("/campaigns");
     revalidatePath("/creator/missions");
