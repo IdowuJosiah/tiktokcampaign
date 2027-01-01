@@ -125,7 +125,7 @@ const MAX_HASHTAG_LENGTH = 50;
 const MAX_RULE_LENGTH = 200;
 
 function writeErrorRedirect(path: string, error: unknown): never {
-  const message = extractErrorMessage(error, "Unable to reach Supabase.");
+  const message = extractErrorMessage(error, "Unable to reach database.");
   console.error("Database write failed:", message, error);
   const code =
     message.toLowerCase().includes("abort") ||

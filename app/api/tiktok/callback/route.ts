@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { db } from "@/lib/db";
 import { getAppOrigin } from "@/lib/origin";
 import { exchangeCodeForAccessToken, fetchTikTokUserInfo } from "@/lib/tiktok";
 
@@ -39,38 +40,62 @@ export async function GET(request: NextRequest) {
   try {
     const tokens = await exchangeCodeForAccessToken({ code, redirectUri, codeVerifier });
     const profile = await fetchTikTokUserInfo(tokens.accessToken);
-    const supabase = createServerSupabaseClient();
 
-    const { data: existingCreator, error: findError } = await supabase
-      .from("creators")
-      .select("id")
-      .eq("user_id", session.id)
-      .maybeSingle();
+    const existingRes = await db.execute({
+      sql: "SELECT id FROM creators WHERE user_id = ? LIMIT 1",
+      args: [session.id],
+    });
+    const existingCreator = existingRes.rows[0];
 
-    if (findError) throw findError;
-
-    const update = {
-      tiktok_handle: `@${profile.username}`,
-      tiktok_open_id: profile.openId,
-      tiktok_username: profile.username,
-      tiktok_avatar_url: profile.avatarUrl,
-      tiktok_verified_at: new Date().toISOString(),
-      tiktok_access_token: tokens.accessToken,
-      tiktok_refresh_token: tokens.refreshToken,
-      tiktok_token_expires_at: new Date(Date.now() + tokens.expiresInSeconds * 1000).toISOString(),
-    };
+    const nowIso = new Date().toISOString();
+    const expiresIso = new Date(Date.now() + tokens.expiresInSeconds * 1000).toISOString();
 
     if (existingCreator) {
-      const { error } = await supabase.from("creators").update(update).eq("id", existingCreator.id);
-      if (error) throw error;
-    } else {
-      const { error } = await supabase.from("creators").insert({
-        user_id: session.id,
-        display_name: profile.displayName || profile.username,
-        country: "NG",
-        ...update,
+      await db.execute({
+        sql: `UPDATE creators
+              SET tiktok_handle = ?,
+                  tiktok_open_id = ?,
+                  tiktok_username = ?,
+                  tiktok_avatar_url = ?,
+                  tiktok_verified_at = ?,
+                  tiktok_access_token = ?,
+                  tiktok_refresh_token = ?,
+                  tiktok_token_expires_at = ?
+              WHERE id = ?`,
+        args: [
+          `@${profile.username}`,
+          profile.openId,
+          profile.username,
+          profile.avatarUrl,
+          nowIso,
+          tokens.accessToken,
+          tokens.refreshToken,
+          expiresIso,
+          String(existingCreator.id),
+        ],
       });
-      if (error) throw error;
+    } else {
+      await db.execute({
+        sql: `INSERT INTO creators (
+                id, user_id, display_name, country, tiktok_handle,
+                tiktok_open_id, tiktok_username, tiktok_avatar_url,
+                tiktok_verified_at, tiktok_access_token, tiktok_refresh_token,
+                tiktok_token_expires_at
+              ) VALUES (?, ?, ?, 'NG', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          randomUUID(),
+          session.id,
+          profile.displayName || profile.username,
+          `@${profile.username}`,
+          profile.openId,
+          profile.username,
+          profile.avatarUrl,
+          nowIso,
+          tokens.accessToken,
+          tokens.refreshToken,
+          expiresIso,
+        ],
+      });
     }
 
     return NextResponse.redirect(new URL("/creator/profile?success=tiktok_verified", request.url));

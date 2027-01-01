@@ -16,15 +16,13 @@ Create a local env file:
 cp .env.example .env.local
 ```
 
-Fill in:
+Fill in `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `SESSION_SECRET`, and provider credentials, then push the SQLite schema to Turso:
 
 ```bash
-NEXT_PUBLIC_SUPABASE_URL=
-NEXT_PUBLIC_SUPABASE_ANON_KEY=
-SUPABASE_SERVICE_ROLE_KEY=
+npm run db:push
 ```
 
-Use the SQL in `database/phase-1-schema.sql` to create the Phase 1 Supabase tables.
+See [DEPLOY.md](./DEPLOY.md) for Render + Turso production deployment steps.
 
 ## Development
 

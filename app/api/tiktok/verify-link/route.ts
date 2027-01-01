@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAppSession } from "@/lib/auth";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { db } from "@/lib/db";
 import { fetchTikTokVideoAuthor } from "@/lib/tiktok";
 
 function isTikTokUrl(value: string) {
@@ -28,16 +28,28 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ ok: false, reason: "invalid" });
   }
 
-  const supabase = createServerSupabaseClient();
-  const { data: creator, error } = await supabase
-    .from("creators")
-    .select("tiktok_verified_at, tiktok_username, tiktok_handle")
-    .eq("user_id", session.id)
-    .maybeSingle();
-
-  if (error) {
+  let creator: {
+    tiktok_verified_at: string | null;
+    tiktok_username: string | null;
+    tiktok_handle: string | null;
+  } | null = null;
+  try {
+    const res = await db.execute({
+      sql: "SELECT tiktok_verified_at, tiktok_username, tiktok_handle FROM creators WHERE user_id = ? LIMIT 1",
+      args: [session.id],
+    });
+    const row = res.rows[0];
+    if (row) {
+      creator = {
+        tiktok_verified_at: row.tiktok_verified_at ? String(row.tiktok_verified_at) : null,
+        tiktok_username: row.tiktok_username ? String(row.tiktok_username) : null,
+        tiktok_handle: row.tiktok_handle ? String(row.tiktok_handle) : null,
+      };
+    }
+  } catch {
     return NextResponse.json({ ok: false, reason: "unavailable" }, { status: 503 });
   }
+
   if (!creator || !creator.tiktok_verified_at) {
     return NextResponse.json({ ok: false, reason: "tiktok_required" });
   }

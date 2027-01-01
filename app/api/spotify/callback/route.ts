@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getAppSession } from "@/lib/auth";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { db } from "@/lib/db";
 import { getAppOrigin } from "@/lib/origin";
 import { exchangeCodeForAccessToken, fetchSpotifyUserInfo } from "@/lib/spotify";
 
@@ -39,36 +39,41 @@ export async function GET(request: NextRequest) {
   try {
     const tokens = await exchangeCodeForAccessToken({ code, redirectUri, codeVerifier });
     const profile = await fetchSpotifyUserInfo(tokens.accessToken);
-    const supabase = createServerSupabaseClient();
 
     // Spotify connects onto the existing creator record; a creator must link
     // TikTok first (that's what creates the row), so if there's no row here the
     // creator hasn't finished the primary onboarding step.
-    const { data: existingCreator, error: findError } = await supabase
-      .from("creators")
-      .select("id")
-      .eq("user_id", session.id)
-      .maybeSingle();
+    const existingRes = await db.execute({
+      sql: "SELECT id FROM creators WHERE user_id = ? LIMIT 1",
+      args: [session.id],
+    });
+    const existingCreator = existingRes.rows[0];
 
-    if (findError) throw findError;
     if (!existingCreator) {
       return NextResponse.redirect(
         new URL("/creator/profile?error=spotify_needs_tiktok_first", request.url),
       );
     }
 
-    const { error } = await supabase
-      .from("creators")
-      .update({
-        spotify_user_id: profile.spotifyUserId,
-        spotify_display_name: profile.displayName,
-        spotify_access_token: tokens.accessToken,
-        spotify_refresh_token: tokens.refreshToken,
-        spotify_token_expires_at: new Date(Date.now() + tokens.expiresInSeconds * 1000).toISOString(),
-        spotify_connected_at: new Date().toISOString(),
-      })
-      .eq("id", existingCreator.id);
-    if (error) throw error;
+    await db.execute({
+      sql: `UPDATE creators
+            SET spotify_user_id = ?,
+                spotify_display_name = ?,
+                spotify_access_token = ?,
+                spotify_refresh_token = ?,
+                spotify_token_expires_at = ?,
+                spotify_connected_at = ?
+            WHERE id = ?`,
+      args: [
+        profile.spotifyUserId,
+        profile.displayName,
+        tokens.accessToken,
+        tokens.refreshToken,
+        new Date(Date.now() + tokens.expiresInSeconds * 1000).toISOString(),
+        new Date().toISOString(),
+        String(existingCreator.id),
+      ],
+    });
 
     return NextResponse.redirect(new URL("/creator/profile?success=spotify_connected", request.url));
   } catch (error) {

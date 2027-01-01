@@ -1,8 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getAppSession } from "@/lib/auth";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { db } from "@/lib/db";
 import { verifyPaystackTransaction } from "@/lib/paystack";
 import { extractErrorMessage } from "@/lib/errors";
+
+function isUniqueConstraintError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  const msg = error instanceof Error ? error.message : String(error);
+  return code.startsWith("SQLITE_CONSTRAINT") || msg.toLowerCase().includes("unique constraint");
+}
 
 export async function GET(request: NextRequest) {
   const session = await getAppSession();
@@ -16,44 +24,48 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const supabase = createServerSupabaseClient();
-
-    const { data: existing, error: existingError } = await supabase
-      .from("brand_wallet_transactions")
-      .select("id")
-      .eq("paystack_reference", reference)
-      .maybeSingle();
-
-    if (existingError) throw existingError;
-    if (existing) {
+    const existingRes = await db.execute({
+      sql: "SELECT id FROM brand_wallet_transactions WHERE paystack_reference = ? LIMIT 1",
+      args: [reference],
+    });
+    if (existingRes.rows.length > 0) {
       return NextResponse.redirect(new URL("/brand/wallet?success=funds_added", request.url));
     }
 
-    const { data: brands, error: brandError } = await supabase
-      .from("brands")
-      .select("id")
-      .eq("owner_user_id", session.id)
-      .order("created_at", { ascending: true })
-      .limit(1);
-
-    if (brandError) throw brandError;
-    const brand = brands?.[0];
-    if (!brand) throw new Error("Brand profile not found.");
+    const brandRes = await db.execute({
+      sql: "SELECT id FROM brands WHERE owner_user_id = ? ORDER BY created_at ASC LIMIT 1",
+      args: [session.id],
+    });
+    const brandRow = brandRes.rows[0];
+    if (!brandRow) throw new Error("Brand profile not found.");
+    const brandId = String(brandRow.id);
 
     const result = await verifyPaystackTransaction(reference);
     if (!result.success) {
       return NextResponse.redirect(new URL("/brand/wallet?error=deposit_not_successful", request.url));
     }
 
-    const { error: insertError } = await supabase.from("brand_wallet_transactions").insert({
-      brand_id: brand.id,
-      amount_cents: result.amountCents,
-      type: "deposit",
-      status: "completed",
-      paystack_reference: reference,
-    });
+    // Verify this Paystack transaction actually belongs to the signed-in brand
+    // so one brand cannot replay another brand's deposit reference.
+    const metaBrandId = typeof result.metadata?.brand_id === "string" ? result.metadata.brand_id : null;
+    const belongsToBrand = metaBrandId
+      ? metaBrandId === brandId
+      : reference.startsWith(`brand_${brandId.slice(0, 8)}_`);
+    if (!belongsToBrand) {
+      return NextResponse.redirect(new URL("/brand/wallet?error=deposit_verification_failed", request.url));
+    }
 
-    if (insertError) throw insertError;
+    try {
+      await db.execute({
+        sql: `INSERT INTO brand_wallet_transactions (
+                id, brand_id, amount_cents, type, status, paystack_reference
+              ) VALUES (?, ?, ?, 'deposit', 'completed', ?)`,
+        args: [randomUUID(), brandId, result.amountCents, reference],
+      });
+    } catch (insertError) {
+      // Ignore unique constraint error in case the Paystack webhook already credited it.
+      if (!isUniqueConstraintError(insertError)) throw insertError;
+    }
 
     return NextResponse.redirect(new URL("/brand/wallet?success=funds_added", request.url));
   } catch (error) {
