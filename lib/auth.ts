@@ -14,13 +14,14 @@ export type AppSession = {
 };
 
 // Sessions are stateless cookies, so they must be signed to prevent a user from
-// editing the JSON to escalate their role or impersonate another account. We
-// prefer an explicit SESSION_SECRET but fall back to the service-role key, which
-// is already a server-only secret, so signing works without extra configuration.
+// editing the JSON to escalate their role or impersonate another account.
+// Requires a dedicated SESSION_SECRET env var and fails loudly if missing.
 function getSessionSecret(): string {
-  const secret = process.env.SESSION_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const secret = process.env.SESSION_SECRET?.trim();
   if (!secret) {
-    throw new Error("SESSION_SECRET (or SUPABASE_SERVICE_ROLE_KEY) must be set to sign sessions.");
+    throw new Error(
+      "SESSION_SECRET environment variable must be set to sign sessions.",
+    );
   }
   return secret;
 }

@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
+import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import type { UserRole } from "@/lib/domain";
 import { setAppSession } from "@/lib/auth";
-import { createServerSupabaseClient, createSupabaseCookieAuthClient } from "@/lib/supabase/server";
+import { db } from "@/lib/db";
+import { exchangeGoogleCodeForTokens, fetchGoogleUserInfo } from "@/lib/google";
 
 function normalizeRole(role: unknown): UserRole {
   if (role === "admin") return "admin";
@@ -9,42 +12,73 @@ function normalizeRole(role: unknown): UserRole {
   return "creator";
 }
 
-async function ensureUser(email: string, role: UserRole) {
-  const supabase = createServerSupabaseClient();
-  const { data: existingUser, error: findError } = await supabase
-    .from("users")
-    .select("id, role")
-    .eq("email", email)
-    .maybeSingle();
+function isUniqueConstraintError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
+  const msg = error instanceof Error ? error.message : String(error);
+  return code.startsWith("SQLITE_CONSTRAINT") || msg.toLowerCase().includes("unique constraint");
+}
 
-  if (findError) throw findError;
+async function ensureUser(email: string, role: UserRole) {
+  const existingRes = await db.execute({
+    sql: "SELECT id, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+    args: [email],
+  });
+  const existingUser = existingRes.rows[0];
   if (existingUser) {
     return {
-      id: existingUser.id as string,
-      role: existingUser.role === "brand" || existingUser.role === "admin" ? existingUser.role : "creator",
+      id: String(existingUser.id),
+      role: normalizeRole(existingUser.role),
       isNew: false,
     };
   }
 
-  const { data: user, error } = await supabase
-    .from("users")
-    .insert({ email, role })
-    .select("id, role")
-    .single();
-
-  if (error) throw error;
-  return { id: user.id as string, role: normalizeRole(user.role), isNew: true };
+  const id = randomUUID();
+  try {
+    await db.execute({
+      sql: "INSERT INTO users (id, email, role) VALUES (?, ?, ?)",
+      args: [id, email, role],
+    });
+    return { id, role, isNew: true };
+  } catch (error) {
+    if (isUniqueConstraintError(error)) {
+      const racedRes = await db.execute({
+        sql: "SELECT id, role FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+        args: [email],
+      });
+      const raced = racedRes.rows[0];
+      if (raced) {
+        return {
+          id: String(raced.id),
+          role: normalizeRole(raced.role),
+          isNew: false,
+        };
+      }
+    }
+    throw error;
+  }
 }
 
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
   const providerError = url.searchParams.get("error") || url.searchParams.get("error_code");
   const providerDescription = url.searchParams.get("error_description");
-  const shouldChooseRole = url.searchParams.get("chooseRole") === "1";
+
+  const cookieStore = await cookies();
+  const expectedState = cookieStore.get("google_oauth_state")?.value;
+  const codeVerifier = cookieStore.get("google_oauth_code_verifier")?.value;
+  const requestedRole = cookieStore.get("google_oauth_role")?.value;
+  const shouldChooseRole = cookieStore.get("google_oauth_choose_role")?.value === "1";
+
+  cookieStore.delete("google_oauth_state");
+  cookieStore.delete("google_oauth_code_verifier");
+  cookieStore.delete("google_oauth_role");
+  cookieStore.delete("google_oauth_choose_role");
 
   if (providerError) {
-    console.error("Supabase OAuth provider error:", providerError, providerDescription);
+    console.error("Google OAuth provider error:", providerError, providerDescription);
     return NextResponse.redirect(new URL("/login?error=oauth_provider_failed", request.url));
   }
 
@@ -52,20 +86,26 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(new URL("/login?error=oauth_missing_code", request.url));
   }
 
-  try {
-    const supabase = await createSupabaseCookieAuthClient();
-    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+  if (!state || !expectedState || !codeVerifier || state !== expectedState) {
+    return NextResponse.redirect(new URL("/login?error=oauth_exchange_failed", request.url));
+  }
 
-    if (error) {
-      console.error("Supabase OAuth code exchange failed:", error.message);
-      return NextResponse.redirect(new URL("/login?error=oauth_exchange_failed", request.url));
-    }
-    const email = data.user?.email;
+  const origin = process.env.NEXT_PUBLIC_SITE_URL ?? url.origin;
+  const redirectUri = `${origin}/auth/callback`;
+
+  try {
+    const tokens = await exchangeGoogleCodeForTokens({
+      code,
+      redirectUri,
+      codeVerifier,
+    });
+    const profile = await fetchGoogleUserInfo(tokens.accessToken);
+    const email = profile.email;
     if (!email) {
       return NextResponse.redirect(new URL("/login?error=oauth_email_missing", request.url));
     }
 
-    const initialRole = normalizeRole(data.user?.user_metadata?.role ?? url.searchParams.get("role"));
+    const initialRole = normalizeRole(requestedRole ?? url.searchParams.get("role"));
     const appUser = await ensureUser(email, initialRole);
     await setAppSession({ id: appUser.id, email, role: appUser.role });
 

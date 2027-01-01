@@ -1,8 +1,9 @@
 "use server";
 
 import { randomUUID, timingSafeEqual } from "crypto";
+import bcrypt from "bcryptjs";
 import { revalidatePath } from "next/cache";
-import { headers } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import {
   clearAppSession,
@@ -13,9 +14,10 @@ import {
 import { db } from "@/lib/db";
 import type { UserRole } from "@/lib/domain";
 import {
-  createServerSupabaseClient,
-  createSupabaseCookieAuthClient,
-} from "@/lib/supabase/server";
+  buildGoogleAuthorizeUrl,
+  createPkcePair as createGooglePkcePair,
+  createState as createGoogleState,
+} from "@/lib/google";
 import { extractErrorMessage } from "@/lib/errors";
 import {
   extractSpotifyTrackId,
@@ -569,35 +571,43 @@ export async function initiateBrandDeposit(formData: FormData) {
 
 export async function signUp(formData: FormData) {
   const role = asString(formData, "role") === "brand" ? "brand" : "creator";
-  const email = asString(formData, "email");
+  const email = asString(formData, "email").toLowerCase();
   const password = asString(formData, "password");
   const name = asString(formData, "name");
   const tiktokHandle = asString(formData, "tiktokHandle");
-  const supabase = createServerSupabaseClient();
 
   try {
-    const { error } = await supabase.auth.admin.createUser({
-      email,
-      password,
-      email_confirm: true,
-      user_metadata: {
-        name,
-        role,
-      },
-    });
+    if (!email || !password) {
+      throw new Error("Invalid credentials.");
+    }
 
-    if (error) throw error;
-    const appUser = await ensureUser(email, role);
-    if (appUser.role !== role) {
+    const existingRes = await db.execute({
+      sql: "SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+      args: [email],
+    });
+    if (existingRes.rows.length > 0) {
+      throw new Error("User already registered.");
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    const userId = randomUUID();
+
+    try {
       await db.execute({
-        sql: "UPDATE users SET role = ? WHERE id = ?",
-        args: [role, appUser.id],
+        sql: "INSERT INTO users (id, email, role, password_hash) VALUES (?, ?, ?, ?)",
+        args: [userId, email, role, passwordHash],
       });
+    } catch (insertError) {
+      if (isUniqueConstraintError(insertError)) {
+        throw new Error("User already registered.");
+      }
+      throw insertError;
     }
+
     if (role === "creator" && tiktokHandle) {
-      await ensureCreatorForUser(appUser.id, tiktokHandle, name);
+      await ensureCreatorForUser(userId, tiktokHandle, name);
     }
-    await setAppSession({ id: appUser.id, email, role });
+    await setAppSession({ id: userId, email, role });
   } catch (error) {
     authErrorRedirect("/signup", error);
   }
@@ -617,28 +627,37 @@ export async function continueWithGoogle(formData: FormData) {
     headerStore.get("origin") ??
     process.env.NEXT_PUBLIC_SITE_URL ??
     "http://localhost:3000";
-  const supabase = await createSupabaseCookieAuthClient();
   const role = formData.get("role") === "brand" ? "brand" : "creator";
 
-  const { data, error } = await supabase.auth.signInWithOAuth({
-    provider: "google",
-    options: {
-      redirectTo: `${origin}/auth/callback?chooseRole=1&role=${role}`,
-      queryParams: {
-        access_type: "offline",
-        prompt: "consent",
-      },
-    },
-  });
+  const { codeVerifier, codeChallenge } = createGooglePkcePair();
+  const state = createGoogleState();
+  const redirectUri = `${origin}/auth/callback`;
 
-  if (error || !data.url) {
-    authErrorRedirect(
-      "/signup",
-      error ?? new Error("Google OAuth URL was not returned."),
-    );
+  let authorizeUrl: string;
+  try {
+    authorizeUrl = buildGoogleAuthorizeUrl({
+      state,
+      codeChallenge,
+      redirectUri,
+    });
+  } catch (error) {
+    authErrorRedirect("/signup", error);
   }
 
-  redirect(data.url);
+  const cookieStore = await cookies();
+  const cookieOptions = {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 60 * 10,
+  };
+  cookieStore.set("google_oauth_state", state, cookieOptions);
+  cookieStore.set("google_oauth_code_verifier", codeVerifier, cookieOptions);
+  cookieStore.set("google_oauth_role", role, cookieOptions);
+  cookieStore.set("google_oauth_choose_role", "1", cookieOptions);
+
+  redirect(authorizeUrl);
 }
 
 export async function chooseAccountRole(formData: FormData) {
@@ -701,29 +720,33 @@ export async function demoLogIn(email: string) {
 }
 
 export async function logIn(formData: FormData) {
-  const email = asString(formData, "email");
+  const email = asString(formData, "email").toLowerCase();
   const password = asString(formData, "password");
-  const supabase = createServerSupabaseClient();
   let destination = "/creator/missions";
 
   try {
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
+    const res = await db.execute({
+      sql: "SELECT id, email, role, password_hash FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+      args: [email],
     });
+    const user = res.rows[0];
+    const passwordHash = user?.password_hash ? String(user.password_hash) : null;
 
-    if (error) throw error;
-
-    const role = normalizeRole(data.user?.user_metadata?.role);
-    const appUser = await ensureUser(email, role);
-    if (appUser.role !== role) {
-      await db.execute({
-        sql: "UPDATE users SET role = ? WHERE id = ?",
-        args: [role, appUser.id],
-      });
+    if (!user || !passwordHash) {
+      throw new Error("Invalid login credentials.");
     }
-    const effectiveRole = appUser.role !== role ? role : appUser.role;
-    await setAppSession({ id: appUser.id, email, role: effectiveRole });
+
+    const passwordMatches = await bcrypt.compare(password, passwordHash);
+    if (!passwordMatches) {
+      throw new Error("Invalid login credentials.");
+    }
+
+    const effectiveRole = normalizeRole(user.role);
+    await setAppSession({
+      id: String(user.id),
+      email: String(user.email),
+      role: effectiveRole,
+    });
     destination =
       effectiveRole === "admin"
         ? "/admin"
